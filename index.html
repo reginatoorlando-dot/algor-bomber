@@ -1454,6 +1454,44 @@ button.pc-ovr { appearance: none; border: 0; background: none; padding: 0; margi
 .wx-p { color: #2f6fc0; font-size: 11.5px; }
 .wx-l { color: var(--ink-2); font-weight: 500; }
 
+/* ---- attività dall'orologio: mappa termica, battito, campo ---- */
+.heat-img { pointer-events: none; }
+.heat-lbl text { font: 700 4px/1 var(--f-body); fill: rgba(255, 255, 255, 0.92); text-anchor: middle; letter-spacing: 0.04em; paint-order: stroke; stroke: rgba(0, 0, 0, 0.38); stroke-width: 0.7px; text-transform: uppercase; }
+.heat-lbl path { fill: none; stroke: rgba(255, 255, 255, 0.9); stroke-width: 0.9; stroke-linecap: round; stroke-linejoin: round; }
+.chip.hr { background: var(--bad-soft); color: var(--bad); gap: 3px; }
+.act-row .chip.hr .ic { width: 13px; height: 13px; }
+.hr-line { display: block; width: 100%; height: 56px; }
+.hr-line path { fill: none; stroke: var(--bad); stroke-width: 1.6; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
+.hrz { display: flex; gap: 2px; height: 12px; border-radius: 6px; overflow: hidden; }
+.hrz i { flex: 1 1 0; min-width: 3px; }
+.hrz .z1, .hrz-l .z1 { background: #9aa6b2; }
+.hrz .z2, .hrz-l .z2 { background: #4f97d9; }
+.hrz .z3, .hrz-l .z3 { background: #3fae74; }
+.hrz .z4, .hrz-l .z4 { background: #f0a030; }
+.hrz .z5, .hrz-l .z5 { background: #e0503a; }
+.hrz-l { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--ink-2); }
+.hrz-l span { display: inline-flex; align-items: center; gap: 5px; }
+.hrz-l i { width: 9px; height: 9px; border-radius: 3px; display: inline-block; }
+.hrz-l b { color: var(--ink); font-weight: 700; }
+.act-flip { display: flex; align-items: center; gap: 10px; max-width: 460px; width: 100%; margin: 0 auto; }
+.act-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+.act-how summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.act-how p { margin-top: 6px; }
+.link.tiny-link { font-size: 12px; padding: 0; }
+.fe-wrap { border-radius: 18px; overflow: hidden; box-shadow: var(--shadow); max-width: 460px; width: 100%; margin: 0 auto; }
+.fe-svg { display: block; width: 100%; height: auto; aspect-ratio: 1; touch-action: none; cursor: grab; background: #183022; }
+.fe-bg { fill: #183022; }
+.fe-pts rect { fill: #ffcf5a; }
+.fe-rect { fill: rgba(255, 255, 255, 0.07); stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.fe-line { fill: none; stroke: rgba(255, 255, 255, 0.75); stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.fe-goal { fill: none; stroke: #fff; stroke-width: 6; vector-effect: non-scaling-stroke; stroke-linecap: round; }
+.fe-goal.a { stroke: #7aa5ff; }
+.fe-n { font: 700 4px/1 var(--f-body); fill: rgba(255, 255, 255, 0.55); text-anchor: middle; }
+.fe-pad { display: flex; flex-direction: column; gap: 8px; }
+.fe-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.fe-row > .small { min-width: 78px; }
+.fe-row .btn.sm { min-width: 44px; justify-content: center; }
+.seg-scroll.wide .seg { min-width: 620px; }
 </style>
 </head>
 <body>
@@ -2180,6 +2218,688 @@ const Engine = (() => {
 
 
 /* ============================================================
+   ATTIVITÀ DALL'OROLOGIO: lettura dei file (.FIT, .GPX, .TCX, lo zip di Garmin) e calcoli.
+   Tutto sul telefono: nel database va solo il risultato (chilometri, velocità, scatti, battito,
+   mappa termica come griglia di caselle da 2 metri), mai la traccia GPS.
+   Funzioni pure, senza dipendenze dal DOM (la mappa termica si disegna più sotto, nell'app).
+   ============================================================ */
+const Gps = (() => {
+  const R_EARTH = 6371008.8;
+  const DEG = Math.PI / 180;
+  const FIT_EPOCH = 631065600000; /* 31 dicembre 1989, 00:00 UTC: lo zero dei tempi nei file .FIT */
+  const SEMI = 180 / 2147483648; /* semicerchi → gradi */
+  const MAX_BYTES = 40 * 1024 * 1024;
+  /* misure tipiche dei campi (lunghezza, larghezza in metri): servono finché il campo non è noto */
+  const DIMS = { 5: [40, 22], 7: [56, 34], 8: [64, 40] };
+  const dimsOf = (fmt) => DIMS[fmt] || DIMS[7];
+  const CELL = 2; /* lato di una casella della mappa termica, in metri */
+  const V_MAX = 10.5; /* oltre 37,8 km/h è un salto del GPS, non una corsa */
+  const SPRINT_ON = 5.0, SPRINT_OFF = 4.2; /* scatto: sopra i 18 km/h per almeno 2 secondi */
+  const err = (code, extra) => Object.assign({ code, gps: true }, extra || {});
+
+  /* ---------- .FIT (Garmin, Coros, Polar, Suunto, Wahoo…) ---------- */
+  const BT_SIZE = [1, 1, 1, 2, 2, 4, 4, 1, 4, 8, 1, 2, 4, 1, 8, 8, 8];
+  function fitValue(dv, o, bt, le) {
+    const t = bt & 0x1f;
+    let v, inv;
+    switch (t) {
+      case 0: case 2: case 13: v = dv.getUint8(o); inv = 0xff; break;
+      case 10: v = dv.getUint8(o); inv = 0; break;
+      case 1: v = dv.getInt8(o); inv = 0x7f; break;
+      case 3: v = dv.getInt16(o, le); inv = 0x7fff; break;
+      case 4: v = dv.getUint16(o, le); inv = 0xffff; break;
+      case 11: v = dv.getUint16(o, le); inv = 0; break;
+      case 5: v = dv.getInt32(o, le); inv = 0x7fffffff; break;
+      case 6: v = dv.getUint32(o, le); inv = 0xffffffff; break;
+      case 12: v = dv.getUint32(o, le); inv = 0; break;
+      case 8: v = dv.getFloat32(o, le); return isFinite(v) ? v : null;
+      case 9: v = dv.getFloat64(o, le); return isFinite(v) ? v : null;
+      default: return null;
+    }
+    return v === inv ? null : v;
+  }
+  function parseFit(u8) {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const recs = [];
+    let pos = 0, files = 0, sport = null;
+    while (pos + 12 <= u8.length) {
+      const hs = u8[pos];
+      if ((hs !== 12 && hs !== 14) || String.fromCharCode(u8[pos + 8], u8[pos + 9], u8[pos + 10], u8[pos + 11]) !== '.FIT') break;
+      files++;
+      const end = Math.min(u8.length, pos + hs + dv.getUint32(pos + 4, true));
+      let p = pos + hs, lastTs = 0;
+      const defs = [];
+      while (p < end) {
+        const h = u8[p++];
+        let def, ts = null;
+        if (h & 0x80) {
+          /* intestazione compressa: il tempo è uno scarto di pochi secondi dall'ultimo */
+          def = defs[(h >> 5) & 3];
+          const off = h & 0x1f;
+          ts = lastTs - (lastTs % 32) + off + (off < lastTs % 32 ? 32 : 0);
+          lastTs = ts;
+        } else if (h & 0x40) {
+          /* definizione: com'è fatto un tipo di messaggio */
+          if (p + 5 > end) break;
+          const le = u8[p + 1] !== 1;
+          const gnum = dv.getUint16(p + 2, le);
+          const nf = u8[p + 4];
+          p += 5;
+          const fields = [];
+          let size = 0;
+          for (let i = 0; i < nf && p + 3 <= end; i++, p += 3) { fields.push({ n: u8[p], s: u8[p + 1], bt: u8[p + 2], o: size }); size += u8[p + 1]; }
+          if (h & 0x20) { const nd = u8[p++]; for (let i = 0; i < nd && p + 3 <= end; i++, p += 3) size += u8[p + 1]; }
+          defs[h & 0x0f] = { gnum, le, fields, size };
+          continue;
+        } else def = defs[h & 0x0f];
+        if (!def) throw err('format');
+        if (p + def.size > end) break;
+        const val = {};
+        for (const f of def.fields) {
+          const bs = BT_SIZE[f.bt & 0x1f];
+          if (bs && f.s >= bs) val[f.n] = fitValue(dv, p + f.o, f.bt, def.le);
+        }
+        p += def.size;
+        if (val[253] != null) { lastTs = val[253]; ts = val[253]; }
+        if (def.gnum === 20 && ts != null) {
+          const la = val[0], lo = val[1];
+          const ok = la != null && lo != null && !(la === 0 && lo === 0);
+          const sp = val[73] != null ? val[73] / 1000 : val[6] != null ? val[6] / 1000 : null;
+          recs.push({ t: FIT_EPOCH + ts * 1000, la: ok ? la * SEMI : null, lo: ok ? lo * SEMI : null,
+            hr: val[3] != null ? val[3] : null, sp, di: val[5] != null ? val[5] / 100 : null });
+        } else if (def.gnum === 18 && val[5] != null && sport == null) sport = val[5];
+      }
+      pos = end + 2;
+    }
+    if (!files) throw err('format');
+    return { recs, src: 'fit', sport };
+  }
+
+  /* ---------- .GPX e .TCX (testo XML: si leggono i punti uno a uno) ---------- */
+  const tag = (body, name) => { const m = new RegExp('<(?:[\\w-]+:)?' + name + '\\b[^>]*>\\s*([^<]*?)\\s*</(?:[\\w-]+:)?' + name + '>', 'i').exec(body); return m ? m[1] : null; };
+  const attr = (s, name) => { const m = new RegExp('\\b' + name + '\\s*=\\s*["\']([^"\']+)["\']', 'i').exec(s); return m ? m[1] : null; };
+  const num = (s) => { if (s == null || s === '') return null; const v = Number(s); return isFinite(v) ? v : null; };
+  function parseGpx(txt) {
+    const recs = [];
+    const re = /<(?:[\w-]+:)?trkpt\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[\w-]+:)?trkpt>)/gi;
+    let m;
+    while ((m = re.exec(txt))) {
+      const body = m[2] || '';
+      const t = Date.parse(tag(body, 'time') || '');
+      if (!isFinite(t)) continue;
+      const la = num(attr(m[1], 'lat')), lo = num(attr(m[1], 'lon'));
+      recs.push({ t, la, lo, hr: num(tag(body, 'hr')), sp: num(tag(body, 'speed')), di: null });
+    }
+    return { recs, src: 'gpx' };
+  }
+  function parseTcx(txt) {
+    const recs = [];
+    const re = /<(?:[\w-]+:)?Trackpoint\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?Trackpoint>/gi;
+    let m;
+    while ((m = re.exec(txt))) {
+      const b = m[1];
+      const t = Date.parse(tag(b, 'Time') || '');
+      if (!isFinite(t)) continue;
+      const hrb = /<(?:[\w-]+:)?HeartRateBpm\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?HeartRateBpm>/i.exec(b);
+      recs.push({ t, la: num(tag(b, 'LatitudeDegrees')), lo: num(tag(b, 'LongitudeDegrees')), hr: hrb ? num(tag(hrb[1], 'Value')) : null,
+        sp: num(tag(b, 'Speed')), di: num(tag(b, 'DistanceMeters')) });
+    }
+    return { recs, src: 'tcx' };
+  }
+
+  /* ---------- lo zip di Garmin Connect («Esporta originale»): dentro c'è il .FIT ---------- */
+  async function unzip(u8) {
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw err('format');
+    let p = dv.getUint32(eocd + 16, true);
+    const n = dv.getUint16(eocd + 10, true);
+    const entries = [];
+    for (let i = 0; i < n && p + 46 <= u8.length && dv.getUint32(p, true) === 0x02014b50; i++) {
+      const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+      const nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+      const off = dv.getUint32(p + 42, true);
+      const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
+      entries.push({ name, method, csize, off });
+      p += 46 + nl + xl + cl;
+    }
+    const pick = entries.find((e) => /\.fit$/i.test(e.name)) || entries.find((e) => /\.(gpx|tcx)$/i.test(e.name));
+    if (!pick) throw err('zipempty');
+    const lh = pick.off;
+    if (dv.getUint32(lh, true) !== 0x04034b50) throw err('format');
+    const start = lh + 30 + dv.getUint16(lh + 26, true) + dv.getUint16(lh + 28, true);
+    const data = u8.subarray(start, start + pick.csize);
+    if (pick.method === 0) return { name: pick.name, bytes: data };
+    if (pick.method !== 8) throw err('zip');
+    if (typeof DecompressionStream !== 'function') throw err('zip');
+    const out = await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+    return { name: pick.name, bytes: new Uint8Array(out) };
+  }
+
+  /* un file qualsiasi: si riconosce dal contenuto, non dal nome */
+  async function readBytes(u8, depth) {
+    if (!u8 || !u8.length) throw err('empty');
+    if (u8.length > MAX_BYTES) throw err('big');
+    if (u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04) {
+      if (depth) throw err('format');
+      const inner = await unzip(u8);
+      return readBytes(inner.bytes, 1);
+    }
+    let out;
+    if (u8.length >= 12 && String.fromCharCode(u8[8], u8[9], u8[10], u8[11]) === '.FIT') out = parseFit(u8);
+    else {
+      const txt = new TextDecoder().decode(u8.subarray(0, Math.min(u8.length, MAX_BYTES)));
+      if (/<(?:[\w-]+:)?gpx[\s>]/i.test(txt)) out = parseGpx(txt);
+      else if (/<(?:[\w-]+:)?TrainingCenterDatabase[\s>]/i.test(txt)) out = parseTcx(txt);
+      else throw err('format');
+    }
+    out.recs = cleanRecs(out.recs);
+    if (!out.recs.length) throw err('empty');
+    return out;
+  }
+  async function readFile(file) {
+    if (!file) throw err('empty');
+    if (file.size > MAX_BYTES) throw err('big');
+    return readBytes(new Uint8Array(await file.arrayBuffer()), 0);
+  }
+  /* in ordine di tempo, un punto per istante, coordinate e numeri sensati */
+  function cleanRecs(recs) {
+    const out = [];
+    recs.filter((r) => r && isFinite(r.t)).sort((a, b) => a.t - b.t).forEach((r) => {
+      const okPos = isFinite(r.la) && isFinite(r.lo) && Math.abs(r.la) <= 90 && Math.abs(r.lo) <= 180 && !(r.la === 0 && r.lo === 0);
+      const x = { t: r.t, la: okPos ? r.la : null, lo: okPos ? r.lo : null,
+        hr: isFinite(r.hr) && r.hr >= 30 && r.hr <= 240 ? r.hr : null,
+        sp: isFinite(r.sp) && r.sp >= 0 && r.sp < 60 ? r.sp : null,
+        di: isFinite(r.di) && r.di >= 0 ? r.di : null };
+      const prev = out[out.length - 1];
+      if (prev && prev.t === x.t) {
+        /* stesso istante: si tengono i valori che ci sono */
+        Object.keys(x).forEach((k) => { if (x[k] != null) prev[k] = x[k]; });
+      } else out.push(x);
+    });
+    return out;
+  }
+
+  /* ---------- coordinate: metri su un piano attorno a un punto (est = x, nord = y) ---------- */
+  function frameAt(la0, lo0) {
+    const kx = R_EARTH * DEG * Math.cos(la0 * DEG), ky = R_EARTH * DEG;
+    return {
+      la0, lo0,
+      xy: (la, lo) => [(lo - lo0) * kx, (la - la0) * ky],
+      ll: (x, y) => [la0 + y / ky, lo0 + x / kx],
+    };
+  }
+  const r6 = (v) => Math.round(v * 1e6) / 1e6;
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const r2 = (v) => Math.round(v * 100) / 100;
+  const median = (a) => { if (!a.length) return NaN; const s = a.slice().sort((x, y) => x - y); const k = s.length >> 1; return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2; };
+  /* percentile pesato: xs valori, ws pesi */
+  function wpct(xs, ws, q) {
+    const idx = xs.map((_, i) => i).sort((a, b) => xs[a] - xs[b]);
+    const tot = ws.reduce((s, w) => s + w, 0);
+    let acc = 0;
+    for (const i of idx) { acc += ws[i]; if (acc >= q * tot) return xs[i]; }
+    return xs[idx[idx.length - 1]];
+  }
+
+  /* posizioni e velocità lisciate (filtro di Kalman avanti e indietro, moto a velocità costante):
+     toglie il tremolio del GPS senza tagliare le curve. P: [{ t, x, y }] in ordine di tempo */
+  function smooth(P, qa, rm) {
+    const n = P.length;
+    const out = P.map((p) => ({ t: p.t, x: p.x, y: p.y, vx: 0, vy: 0 }));
+    if (n < 3) return out;
+    const q = (qa || 3.5) ** 2, r = (rm || 2.5) ** 2;
+    ['x', 'y'].forEach((ax) => {
+      const xf = new Float64Array(n), vf = new Float64Array(n);
+      const pf = [], pp = [], xp = new Float64Array(n), vp = new Float64Array(n);
+      let x = P[0][ax], v = 0, P00 = r, P01 = 0, P11 = 25;
+      for (let k = 0; k < n; k++) {
+        if (k) {
+          const dt = Math.max(0.2, Math.min(10, (P[k].t - P[k - 1].t) / 1000));
+          x += v * dt;
+          const a = P00 + 2 * dt * P01 + dt * dt * P11 + q * dt ** 4 / 4;
+          const b = P01 + dt * P11 + q * dt ** 3 / 2;
+          const c = P11 + q * dt * dt;
+          P00 = a; P01 = b; P11 = c;
+        }
+        xp[k] = x; vp[k] = v; pp.push([P00, P01, P11]);
+        const S = P00 + r, K0 = P00 / S, K1 = P01 / S, e = P[k][ax] - x;
+        x += K0 * e; v += K1 * e;
+        const a = (1 - K0) * P00, b = (1 - K0) * P01, c = P11 - K1 * P01;
+        P00 = a; P01 = b; P11 = c;
+        xf[k] = x; vf[k] = v; pf.push([P00, P01, P11]);
+      }
+      /* all'indietro (Rauch-Tung-Striebel) */
+      let xs = xf[n - 1], vs = vf[n - 1];
+      out[n - 1][ax] = xs; out[n - 1]['v' + ax] = vs;
+      for (let k = n - 2; k >= 0; k--) {
+        const dt = Math.max(0.2, Math.min(10, (P[k + 1].t - P[k].t) / 1000));
+        const [f00, f01, f11] = pf[k], [p00, p01, p11] = pp[k + 1];
+        /* C = Pf F' Pp^-1 */
+        const m00 = f00 + dt * f01, m01 = f01, m10 = f01 + dt * f11, m11 = f11;
+        const det = p00 * p11 - p01 * p01 || 1e-9;
+        const i00 = p11 / det, i01 = -p01 / det, i11 = p00 / det;
+        const c00 = m00 * i00 + m01 * i01, c01 = m00 * i01 + m01 * i11, c10 = m10 * i00 + m11 * i01, c11 = m10 * i01 + m11 * i11;
+        const dx = xs - xp[k + 1], dv = vs - vp[k + 1];
+        xs = xf[k] + c00 * dx + c01 * dv; vs = vf[k] + c10 * dx + c11 * dv;
+        out[k][ax] = xs; out[k]['v' + ax] = vs;
+      }
+    });
+    return out;
+  }
+
+  /* ---------- il campo: centro, direzione, misure ----------
+     geo (nella partita): c [lat, lng] del centro, a direzione del lato lungo in gradi da nord (0-180),
+     L e W in metri, ag [lat, lng] della porta difesa dalla squadra A (si sceglie la porta più vicina). */
+  function geoLocal(geo, F) {
+    const [cx, cy] = F.xy(geo.c[0], geo.c[1]);
+    const a = geo.a * DEG;
+    return { cx, cy, dx: Math.sin(a), dy: Math.cos(a), L: geo.L, W: geo.W };
+  }
+  function geoOf(f, F) {
+    const [la, lo] = F.ll(f.cx, f.cy);
+    let a = Math.atan2(f.dx, f.dy) / DEG;
+    a = ((a % 180) + 180) % 180;
+    return { c: [r6(la), r6(lo)], a: Math.round(a * 10) / 10, L: Math.round(f.L * 10) / 10, W: Math.round(f.W * 10) / 10 };
+  }
+  /* coordinate di campo: u lungo il campo (0 = porta 0, L = porta 1), s di traverso (0 = destra guardando verso la porta 1) */
+  const toField = (f, x, y) => {
+    const px = x - f.cx, py = y - f.cy;
+    return [px * f.dx + py * f.dy + f.L / 2, -px * f.dy + py * f.dx + f.W / 2];
+  };
+  /* le due porte (centri delle linee di fondo), in [lat, lng] */
+  function goalsOf(geo) {
+    const F = frameAt(geo.c[0], geo.c[1]);
+    const a = geo.a * DEG, h = geo.L / 2;
+    return [F.ll(-Math.sin(a) * h, -Math.cos(a) * h), F.ll(Math.sin(a) * h, Math.cos(a) * h)];
+  }
+  /* la porta di una squadra: 0 o 1 (null se non si sa) */
+  function endOf(geo, side) {
+    if (!geo || !Array.isArray(geo.ag) || (side !== 'a' && side !== 'b')) return null;
+    const F = frameAt(geo.c[0], geo.c[1]);
+    const g = goalsOf(geo).map((p) => F.xy(p[0], p[1]));
+    const [x, y] = F.xy(geo.ag[0], geo.ag[1]);
+    const aEnd = Math.hypot(x - g[0][0], y - g[0][1]) <= Math.hypot(x - g[1][0], y - g[1][1]) ? 0 : 1;
+    return side === 'a' ? aEnd : 1 - aEnd;
+  }
+  /* la porta difesa dalla squadra A, data quella di un giocatore */
+  function agFor(geo, side, own) {
+    const aEnd = side === 'b' ? 1 - own : own;
+    const p = goalsOf(geo)[aEnd];
+    return [r6(p[0]), r6(p[1])];
+  }
+
+  /* direzione prevalente delle corse veloci (in un campo si corre soprattutto da una porta all'altra) */
+  function motionAxis(P) {
+    let c = 0, s = 0, tw = 0;
+    for (let i = 1; i < P.length; i++) {
+      const dt = (P[i].t - P[i - 1].t) / 1000;
+      if (dt <= 0 || dt > 3) continue;
+      const dx = P[i].x - P[i - 1].x, dy = P[i].y - P[i - 1].y;
+      const v = Math.hypot(dx, dy) / dt;
+      if (v < 2.5 || v > V_MAX) continue;
+      const ang = Math.atan2(dx, dy); /* da nord, in senso orario */
+      const w = v * v;
+      c += w * Math.cos(2 * ang); s += w * Math.sin(2 * ang); tw += w;
+    }
+    if (!tw) return null;
+    return { ang: Math.atan2(s, c) / 2, R: Math.hypot(c, s) / tw };
+  }
+
+  /* la direzione in cui il rettangolo che contiene i punti (senza gli estremi) ha l'area più piccola:
+     con tanti giocatori i punti riempiono il campo e i lati del rettangolo sono le linee */
+  function boxAxis(pts0, mx, my) {
+    /* con tanti punti ne basta un campione: il conto si fa 90 volte */
+    const step = Math.max(1, Math.ceil(pts0.length / 1500));
+    const pts = step > 1 ? pts0.filter((_, i) => i % step === 0) : pts0;
+    const ws = pts.map((p) => p.w);
+    let best = 0, bestA = Infinity;
+    for (let d = 0; d < 180; d += 2) {
+      const a = d * DEG, dx = Math.sin(a), dy = Math.cos(a);
+      const us = pts.map((p) => (p.x - mx) * dx + (p.y - my) * dy);
+      const ss = pts.map((p) => -(p.x - mx) * dy + (p.y - my) * dx);
+      const lu = wpct(us, ws, 0.98) - wpct(us, ws, 0.02), ls = wpct(ss, ws, 0.98) - wpct(ss, ws, 0.02);
+      const area = lu * ls;
+      /* il lato lungo è la direzione del campo */
+      if (area < bestA) { bestA = area; best = lu >= ls ? a : a + Math.PI / 2; }
+    }
+    return best;
+  }
+
+  /* il campo più probabile dai punti (x, y, peso) di uno o più giocatori */
+  function estimateField(pts, opt) {
+    const [L0, W0] = opt.dims;
+    const tw = pts.reduce((s, p) => s + p.w, 0) || 1;
+    const mx = pts.reduce((s, p) => s + p.x * p.w, 0) / tw, my = pts.reduce((s, p) => s + p.y * p.w, 0) / tw;
+    let sxx = 0, syy = 0, sxy = 0;
+    pts.forEach((p) => { const dx = p.x - mx, dy = p.y - my; sxx += p.w * dx * dx; syy += p.w * dy * dy; sxy += p.w * dx * dy; });
+    sxx /= tw; syy /= tw; sxy /= tw;
+    const tr = sxx + syy, det = sxx * syy - sxy * sxy;
+    const l1 = tr / 2 + Math.sqrt(Math.max(0, tr * tr / 4 - det)), l2 = Math.max(1e-6, tr - l1);
+    /* asse principale come angolo da nord, in senso orario */
+    const pca = Math.atan2(2 * sxy, syy - sxx) / 2;
+    const gk = opt.role === 'POR' && opt.n < 2;
+    /* direzione delle corse di tutti (il portiere corre di traverso: la sua conta girata) */
+    let C = 0, S = 0, TW = 0;
+    (opt.axes || []).forEach((x) => { if (!x || !(x.R > 0)) return; const a = x.ang + (x.gk ? Math.PI / 2 : 0), w = x.w || 1; C += w * x.R * Math.cos(2 * a); S += w * x.R * Math.sin(2 * a); TW += w; });
+    const run = TW ? { ang: Math.atan2(S, C) / 2, R: Math.hypot(C, S) / TW } : null;
+    let ang;
+    if (run && run.R >= 0.1 && !gk) ang = run.ang;
+    else if (opt.n >= 2) ang = boxAxis(pts, mx, my);
+    else if (l1 / l2 >= 2.2 && !gk) ang = pca;
+    else ang = gk ? pca + Math.PI / 2 : pca;
+    const dx = Math.sin(ang), dy = Math.cos(ang);
+    const us = pts.map((p) => (p.x - mx) * dx + (p.y - my) * dy);
+    const ss = pts.map((p) => -(p.x - mx) * dy + (p.y - my) * dx);
+    const ws = pts.map((p) => p.w);
+    const u1 = wpct(us, ws, 0.01), u2 = wpct(us, ws, 0.99), s1 = wpct(ss, ws, 0.01), s2 = wpct(ss, ws, 0.99);
+    const Lm = u2 - u1, Wm = s2 - s1;
+    const L = Lm > L0 * 1.12 ? Math.min(Lm, L0 * 1.6) : L0;
+    const W = Wm > W0 * 1.12 ? Math.min(Wm, W0 * 1.6) : W0;
+    /* quanto del campo hanno coperto: se poco, il campo sta dalla parte dove si è stati di più */
+    const place = (a1, a2, med, len, cover, roleSide) => {
+      if (cover >= 0.85 * len || !roleSide) return (a1 + a2) / 2;
+      return med - a1 < a2 - med ? a1 - 2 + len / 2 : a2 + 2 - len / 2;
+    };
+    const um = wpct(us, ws, 0.5), sm = wpct(ss, ws, 0.5);
+    const uc = place(u1, u2, um, L, Lm, opt.n < 3 && ['POR', 'DIF', 'ATT'].includes(opt.role));
+    const sc = place(s1, s2, sm, W, Wm, opt.n < 3 && Math.abs(sm - (s1 + s2) / 2) > 0.15 * Wm);
+    return { cx: mx + uc * dx - sc * dy, cy: my + uc * dy + sc * dx, dx, dy, L, W };
+  }
+
+  /* quanta parte dei punti sta dentro il campo (con un margine per l'errore del GPS) */
+  function insideShare(f, pts, margin) {
+    let tin = 0, tot = 0;
+    pts.forEach((p) => {
+      const [u, s] = toField(f, p.x, p.y);
+      tot += p.w;
+      if (u >= -margin && u <= f.L + margin && s >= -margin && s <= f.W + margin) tin += p.w;
+    });
+    return tot ? tin / tot : 0;
+  }
+
+  /* ---------- mappa termica: griglia di caselle da 2 m attorno a un punto (o), secondi in ogni casella ---------- */
+  function b64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  function unb64(str) {
+    const s = atob(str);
+    const out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out;
+  }
+  function makeGrid(pts) {
+    if (!pts.length) return null;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    pts.forEach((p) => { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); });
+    const gx = Math.floor(x0 / CELL), gy = Math.floor(y0 / CELL);
+    const w = Math.min(70, Math.floor(x1 / CELL) - gx + 1), h = Math.min(70, Math.floor(y1 / CELL) - gy + 1);
+    const sec = new Float64Array(w * h);
+    pts.forEach((p) => {
+      const i = Math.floor(p.x / CELL) - gx, j = Math.floor(p.y / CELL) - gy;
+      if (i >= 0 && i < w && j >= 0 && j < h) sec[j * w + i] += p.w;
+    });
+    let mx = 0;
+    for (let i = 0; i < sec.length; i++) mx = Math.max(mx, sec[i]);
+    const k = Math.max(1, mx / 255);
+    const bytes = new Uint8Array(w * h);
+    for (let i = 0; i < sec.length; i++) bytes[i] = sec[i] > 0 ? Math.max(1, Math.min(255, Math.round(sec[i] / k))) : 0;
+    return { x: gx * CELL, y: gy * CELL, w, h, c: CELL, k: Math.round(k * 1000) / 1000, d: b64(bytes) };
+  }
+  /* le caselle piene di una griglia: centro in metri attorno a o, e i secondi */
+  function gridCells(g) {
+    if (!g || !g.d || !(g.w > 0) || !(g.h > 0)) return [];
+    let bytes;
+    try { bytes = unb64(g.d); } catch (e) { return []; }
+    const out = [];
+    const c = g.c || CELL, k = g.k || 1;
+    for (let j = 0; j < g.h; j++) for (let i = 0; i < g.w; i++) {
+      const v = bytes[j * g.w + i];
+      if (v) out.push({ x: g.x + (i + 0.5) * c, y: g.y + (j + 0.5) * c, w: v * k });
+    }
+    return out;
+  }
+  /* le caselle di un'attività salvata, nel piano F */
+  function actPoints(data, F) {
+    if (!data || !Array.isArray(data.o) || !data.g) return [];
+    const [ox, oy] = F.xy(data.o[0], data.o[1]);
+    return gridCells(data.g).map((p) => ({ x: p.x + ox, y: p.y + oy, w: p.w }));
+  }
+
+  /* il campo stimato da più attività salvate (data: o, g, ax, ro); F piano di riferimento, extra punti in più */
+  function fieldFrom(list, fmt, F, extra) {
+    const ok = list.filter((d) => d && Array.isArray(d.o) && d.g);
+    if (!F) { if (!ok.length) return null; F = frameAt(ok[0].o[0], ok[0].o[1]); }
+    const sets = ok.map((d) => (extra && d === ok[0] ? extra : actPoints(d, F))).filter((x) => x.length);
+    const pts = [].concat(...sets);
+    if (!pts.length) return null;
+    /* i portieri corrono poco e in tutte le direzioni: contano solo se non c'è nessun altro */
+    const field = ok.filter((d) => Array.isArray(d.ax) && d.ro !== 'POR');
+    const axes = (field.length ? field : ok.filter((d) => Array.isArray(d.ax))).map((d) => ({ ang: d.ax[0] * DEG, R: d.ax[1], gk: d.ro === 'POR', w: 1 }));
+    const f = estimateField(pts, { dims: dimsOf(fmt), role: ok.length === 1 ? ok[0].ro : null, n: sets.length, axes });
+    return Object.assign(geoOf(f, F), { src: 'auto', n: sets.length });
+  }
+
+  /* ---------- l'analisi di un'attività ----------
+     opt: start (inizio della partita, ms), fmt (5/7/8), role, geo (campo della partita, se c'è),
+          prior (campo salvato in una partita precedente sullo stesso campo), others (attività già salvate),
+          any (usa l'attività anche se l'orario non è quello della partita), hrRef (battito massimo stimato) */
+  function analyze(file, opt) {
+    const recs = file.recs;
+    const all = recs.filter((r) => r.la != null);
+    if (all.length < 60) throw err('nogps');
+    const t0w = opt.start - 45 * 60000, t1w = opt.start + 3 * 3600000;
+    const win = opt.any || !opt.start ? all : all.filter((r) => r.t >= t0w && r.t <= t1w);
+    if (win.length < 60) throw err('time', { first: all[0].t, last: all[all.length - 1].t });
+    const F0 = frameAt(median(win.map((r) => r.la)), median(win.map((r) => r.lo)));
+    const P = win.map((r) => { const [x, y] = F0.xy(r.la, r.lo); return { t: r.t, x, y }; });
+    const dims = opt.geo ? [opt.geo.L, opt.geo.W] : opt.prior ? [opt.prior.L, opt.prior.W] : dimsOf(opt.fmt);
+    /* dove si è stati di più: il centro dei punti, sempre più stretto */
+    let cx = median(P.map((p) => p.x)), cy = median(P.map((p) => p.y));
+    [150, 80, Math.max(30, Math.hypot(dims[0], dims[1]) / 2)].forEach((r) => {
+      const sel = P.filter((p) => Math.hypot(p.x - cx, p.y - cy) <= r);
+      if (sel.length >= 30) { cx = median(sel.map((p) => p.x)); cy = median(sel.map((p) => p.y)); }
+    });
+    const G = opt.geo ? geoLocal(opt.geo, F0) : null;
+    if (G) { cx = G.cx; cy = G.cy; }
+    const reach = Math.hypot(dims[0], dims[1]) / 2 + 12;
+    /* con il campo sistemato a mano bastano 8 metri di margine; se è solo stimato, 15 */
+    const mg = opt.geo && opt.geo.src === 'man' ? 8 : 15;
+    const inside = (p) => (G ? (() => { const [u, s] = toField(G, p.x, p.y); return u >= -mg && u <= G.L + mg && s >= -mg && s <= G.W + mg; })()
+      : Math.hypot(p.x - cx, p.y - cy) <= reach);
+    /* il tempo in campo: il tratto più lungo passato lì, con le uscite brevi (un pallone da riprendere) */
+    const runs = [];
+    let cur = null, outSince = null;
+    P.forEach((p, i) => {
+      const gap = i ? p.t - P[i - 1].t : 0;
+      if (cur && gap > 300000) { runs.push(cur); cur = null; outSince = null; }
+      if (inside(p)) {
+        if (!cur) cur = { a: p.t, b: p.t, tin: 0 };
+        else if (outSince == null) cur.tin += Math.min(gap, 10000);
+        cur.b = p.t; outSince = null;
+      } else if (cur) {
+        if (outSince == null) outSince = p.t;
+        else if (p.t - outSince > 150000) { runs.push(cur); cur = null; outSince = null; }
+      }
+    });
+    if (cur) runs.push(cur);
+    /* un intervallo fuori dal campo fino a un quarto d'ora (a bere, in panchina) non divide la partita:
+       i tratti si uniscono e contano solo quelli in campo */
+    const groups = [];
+    runs.sort((x, y) => x.a - y.a).forEach((r) => {
+      const g = groups[groups.length - 1];
+      if (g && r.a - g.b <= 15 * 60000) { g.parts.push(r); g.b = r.b; g.tin += r.tin; } else groups.push({ a: r.a, b: r.b, tin: r.tin, parts: [r] });
+    });
+    const best = groups.sort((x, y) => y.tin - x.tin)[0];
+    const parts = best ? best.parts.filter((r) => r.b - r.a >= 3 * 60000) : [];
+    if (best && !parts.length) parts.push(best.parts.slice().sort((x, y) => (y.b - y.a) - (x.b - x.a))[0]);
+    if (!parts.length || parts.reduce((s, r) => s + r.b - r.a, 0) < 8 * 60000) throw err('short', { first: all[0].t, last: all[all.length - 1].t });
+    const t0 = parts[0].a, t1 = parts[parts.length - 1].b;
+    const inSeg = (t) => parts.some((r) => t >= r.a && t <= r.b);
+    const seg = recs.filter((r) => inSeg(r.t));
+    const SP = P.filter((p) => inSeg(p.t));
+
+    /* velocità: quella dell'orologio (dal GPS, più precisa) se c'è, altrimenti dai punti lisciati */
+    const segPos = seg.filter((r) => r.la != null);
+    const devSp = segPos.filter((r) => r.sp != null).length >= 0.6 * segPos.length;
+    const sm = smooth(SP);
+    let V;
+    if (devSp) V = seg.map((r) => ({ t: r.t, v: r.sp != null && r.sp <= V_MAX ? r.sp : null }));
+    else V = sm.map((p) => { const v = Math.hypot(p.vx, p.vy); return { t: p.t, v: v <= V_MAX ? v : null }; });
+    /* via i salti isolati: mediana di tre */
+    const vm = V.map((x, i) => {
+      const a = [V[i - 1], x, V[i + 1]].filter((z) => z && z.v != null).map((z) => z.v);
+      return { t: x.t, v: a.length ? median(a) : null };
+    });
+    let dist = 0, dur = 0, hi = 0;
+    for (let i = 1; i < vm.length; i++) {
+      const dt = (vm[i].t - vm[i - 1].t) / 1000;
+      if (dt <= 0 || dt > 10) continue;
+      dur += dt;
+      const a = vm[i - 1].v, b = vm[i].v;
+      const v = a != null && b != null ? (a + b) / 2 : a != null ? a : b;
+      if (v == null) continue;
+      dist += v * dt;
+      /* corsa veloce: sopra i 14,4 km/h */
+      if (v >= 4) hi += v * dt;
+    }
+    /* velocità massima: media di tre punti di fila */
+    const v3 = vm.map((x, i) => { const a = [vm[i - 1], x, vm[i + 1]].filter((z) => z && z.v != null && Math.abs(z.t - x.t) <= 3000); return a.length ? a.reduce((s, z) => s + z.v, 0) / a.length : 0; });
+    const vmax = Math.min(36, v3.reduce((m, v) => Math.max(m, v), 0) * 3.6);
+    let spr = 0, on = null;
+    v3.forEach((v, i) => {
+      if (on == null && v >= SPRINT_ON) on = vm[i].t;
+      else if (on != null && v < SPRINT_OFF) { if (vm[i - 1].t - on >= 1000) spr++; on = null; }
+    });
+    if (on != null && vm[vm.length - 1].t - on >= 1000) spr++;
+    /* tutta l'attività, tragitto compreso: per confrontarla con quella dell'orologio */
+    const withDi = recs.filter((r) => r.di != null);
+    let kmAll = withDi.length > 1 ? (withDi[withDi.length - 1].di - withDi[0].di) / 1000 : null;
+    if (kmAll == null) {
+      const F1 = frameAt(all[0].la, all[0].lo);
+      let d = 0, prev = null;
+      all.forEach((r) => { const q = F1.xy(r.la, r.lo); if (prev) { const s = Math.hypot(q[0] - prev[0], q[1] - prev[1]); if (s < 60) d += s; } prev = q; });
+      kmAll = d / 1000;
+    }
+
+    /* battito: media pesata sul tempo, massimo senza i picchi isolati, zone e andamento ogni 30 secondi */
+    const H = seg.filter((r) => r.hr != null);
+    let hr = null;
+    if (H.length >= 30) {
+      let sw = 0, sh = 0;
+      for (let i = 0; i < H.length; i++) { const dt = Math.min(10, i < H.length - 1 ? (H[i + 1].t - H[i].t) / 1000 : 1); sw += dt; sh += H[i].hr * dt; }
+      const h3 = H.map((x, i) => median([H[Math.max(0, i - 1)].hr, x.hr, H[Math.min(H.length - 1, i + 1)].hr]));
+      const hmax = h3.reduce((m, v) => Math.max(m, v), 0);
+      const ref = Math.max(hmax, opt.hrRef || 0);
+      const z = [0, 0, 0, 0, 0];
+      for (let i = 0; i < H.length; i++) {
+        const dt = Math.min(10, i < H.length - 1 ? (H[i + 1].t - H[i].t) / 1000 : 1);
+        const q = H[i].hr / ref;
+        z[q < 0.6 ? 0 : q < 0.7 ? 1 : q < 0.8 ? 2 : q < 0.9 ? 3 : 4] += dt;
+      }
+      const s = [];
+      for (let t = t0; t <= t1 && s.length < 300; t += 30000) {
+        const b = H.filter((x) => x.t >= t && x.t < t + 30000);
+        s.push(b.length ? Math.round(b.reduce((q, x) => q + x.hr, 0) / b.length) : null);
+      }
+      hr = { avg: Math.round(sh / sw), max: Math.round(hmax), ref: Math.round(ref), z: z.map(Math.round), s, b: 30 };
+    }
+
+    /* la mappa termica: i punti in campo (lisciati appena), pesati con i secondi */
+    const near = (p) => (G ? inside(p) : Math.hypot(p.x - cx, p.y - cy) <= reach);
+    const heat = [];
+    sm.forEach((p, i) => {
+      if (!near(p)) return;
+      const dt = i < sm.length - 1 ? Math.min(5, (sm[i + 1].t - p.t) / 1000) : 1;
+      if (dt > 0) heat.push({ t: p.t, x: p.x, y: p.y, w: dt });
+    });
+    const oLL = F0.ll(cx, cy);
+    const o = [Math.round(oLL[0] * 1e5) / 1e5, Math.round(oLL[1] * 1e5) / 1e5];
+    const F = frameAt(o[0], o[1]);
+    const [ox, oy] = F0.xy(o[0], o[1]);
+    const hp = heat.map((p) => ({ t: p.t, x: p.x - ox, y: p.y - oy, w: p.w }));
+    const grid = makeGrid(hp);
+    const ma = motionAxis(sm.map((p) => ({ t: p.t, x: p.x, y: p.y })));
+    const axis = ma ? { deg: Math.round((((ma.ang / DEG) % 180) + 180) % 180 * 10) / 10, R: Math.round(ma.R * 100) / 100 } : null;
+
+    /* il campo: quello della partita, o quello di una partita precedente sullo stesso campo se ci stai dentro,
+       o stimato dai punti (i tuoi e quelli di chi ha già caricato) */
+    let geo, from;
+    if (opt.geo) { geo = Object.assign({}, opt.geo); from = 'match'; }
+    else {
+      const prior = opt.prior ? geoLocal(opt.prior, F) : null;
+      if (prior && insideShare(prior, hp, 6) >= 0.75) { geo = Object.assign({}, opt.prior); from = 'prior'; }
+      else {
+        const mine = { o, g: grid, ax: axis ? [axis.deg, axis.R] : null, ro: opt.role || null };
+        geo = fieldFrom([mine].concat(opt.others || []), opt.fmt, F, hp);
+        from = 'auto';
+      }
+    }
+    /* da che parte difendevi: dalla tua porta di solito si sta più vicini (in attacco il contrario) */
+    const GL = geoLocal(geo, F);
+    let su = 0, sw2 = 0;
+    hp.forEach((p) => { su += toField(GL, p.x, p.y)[0] * p.w; sw2 += p.w; });
+    const um = sw2 ? su / sw2 : GL.L / 2;
+    const nearEnd = um < GL.L / 2 ? 0 : 1;
+    const own = opt.role === 'ATT' ? 1 - nearEnd : nearEnd;
+    const conf = Math.min(1, Math.abs(um - GL.L / 2) / (GL.L / 4)) * (opt.role === 'CEN' ? 0.5 : 1);
+
+    const data = {
+      v: 1, src: file.src, km: r2(dist / 1000), hi: r2(hi / 1000), kmAll: kmAll != null ? r2(Math.max(kmAll, dist / 1000)) : null, vmax: r1(vmax), spr,
+      dur: Math.round(dur), t0, t1, sp: devSp ? 'dev' : 'pos', n: SP.length, o, g: grid,
+      ax: axis ? [axis.deg, axis.R] : null, ro: opt.role || null,
+    };
+    return { data, hr, geo, from, guess: { own, conf: Math.round(conf * 100) / 100 }, pts: hp };
+  }
+
+  /* ---------- densità per disegnare la mappa termica sul campo (viewBox 100 × 160 dell'app) ----------
+     list: attività ({ data }) da sommare; geo: il campo; own: la porta in basso (0 o 1).
+     Torna una griglia NX × NY (caselle da 2 unità) con i valori da 0 a 1. */
+  const NX = 50, NY = 80;
+  function density(list, geo, own, sigma) {
+    const out = new Float32Array(NX * NY);
+    if (!geo) return out;
+    const F = frameAt(geo.c[0], geo.c[1]);
+    const G = geoLocal(geo, F);
+    const ux = 94 / G.W / 2, uy = 154 / G.L / 2; /* caselle per metro */
+    const sg = sigma || 2.6;
+    const sx = Math.max(0.8, sg * ux), sy = Math.max(0.8, sg * uy);
+    const rx = Math.ceil(3 * sx), ry = Math.ceil(3 * sy);
+    const kx = [], ky = [];
+    for (let i = -rx; i <= rx; i++) kx.push(Math.exp(-(i * i) / (2 * sx * sx)));
+    for (let j = -ry; j <= ry; j++) ky.push(Math.exp(-(j * j) / (2 * sy * sy)));
+    list.forEach((a) => {
+      actPoints(a.data, F).forEach((p) => {
+        let [u, s] = toField(G, p.x, p.y);
+        if (own === 1) { u = G.L - u; s = G.W - s; }
+        /* x da sinistra a destra guardando verso la porta avversaria; y dall'alto */
+        const X = (1.5 + (G.W - s) / G.W * 47), Y = (78.5 - u / G.L * 77);
+        const ci = Math.round(X - 0.5), cj = Math.round(Y - 0.5);
+        for (let j = -ry; j <= ry; j++) {
+          const yy = cj + j;
+          if (yy < 0 || yy >= NY) continue;
+          const wy = ky[j + ry] * p.w;
+          for (let i = -rx; i <= rx; i++) {
+            const xx = ci + i;
+            if (xx >= 0 && xx < NX) out[yy * NX + xx] += wy * kx[i + rx];
+          }
+        }
+      });
+    });
+    let mx = 0;
+    for (let i = 0; i < out.length; i++) mx = Math.max(mx, out[i]);
+    if (mx > 0) for (let i = 0; i < out.length; i++) out[i] /= mx;
+    return out;
+  }
+
+  return { parseFit, parseGpx, parseTcx, unzip, readBytes, readFile, cleanRecs, frameAt, analyze, estimateField, motionAxis,
+    makeGrid, gridCells, actPoints, fieldFrom, smooth, geoLocal, geoOf, toField, goalsOf, endOf, agFor, insideShare, density, dimsOf, NX, NY, FIT_EPOCH };
+})();
+
+/* ============================================================
    MODALITÀ DEMO: database in memoria con la stessa interfaccia
    del db condiviso, più dati di esempio (finti).
    Non scrive mai nel database vero.
@@ -2261,6 +2981,34 @@ const Demo = (() => {
     };
     const isGA = (g) => { const m = docs.get(mp(g, db.me)); return !!(m && m.status === 'active' && m.role === 'admin'); };
     const canManage = (g) => isGA(g) || !!db.admin;
+    const isMember = (g) => { const m = docs.get(mp(g, db.me)); return !!(m && m.status === 'active'); };
+    /* come act_played nell'SQL: chiusa, nelle squadre finali; da chiudere, iniziata e "ci sono" */
+    const actPlayed = (d, u) => {
+      if (!d || d.status === 'cancelled' || d.status === 'poll') return false;
+      if (d.status === 'played' && d.final && Array.isArray(d.final.ids)) return d.final.ids.includes(u);
+      return Engine.matchTime(d) <= Date.now() && !!(d.rsvp && d.rsvp[u] && d.rsvp[u].s === 'in');
+    };
+    const seedActs = (g) => {
+      if (db._actsSeeded) return;
+      db._actsSeeded = true;
+      db._acts = db._acts || [];
+      (db.demoActs || []).forEach((spec) => {
+        const path = 'g/' + g + '/matches/' + spec.mid, d = docs.get(path);
+        if (!d || !d.geo || !d.final) return;
+        const start = Engine.matchTime(d);
+        spec.who.forEach((uid, k) => {
+          const side = (d.final.a || []).includes(uid) ? 'a' : 'b';
+          const role = (d.final.roles || {})[uid] || 'CEN';
+          const own = Gps.endOf(d.geo, side);
+          const rnd = seededRng('act-' + spec.mid + '-' + uid);
+          const recs = demoTrack({ rnd, geo: d.geo, own, role, lane: [-1, 0.2, 1, -0.4, 0.6][k % 5], t0: start + (2 + Math.floor(rnd() * 5)) * 60000, dur: 50 * 60, hr: !spec.noHr.includes(uid) });
+          try {
+            const r = Gps.analyze({ recs, src: 'fit' }, { start, fmt: Number(d.format) || 7, role, geo: d.geo, hrRef: 190 });
+            db._acts.push({ gid: g, mid: spec.mid, uid, data: r.data, hr: r.hr, pub: spec.pub.includes(uid), t: start + 3 * 3600000 + k * 600000 });
+          } catch (e) { /* un'attività di esempio che non torna: si salta */ }
+        });
+      });
+    };
     db.rpc = async (fn, a) => {
       a = a || {};
       switch (fn) {
@@ -2422,6 +3170,41 @@ const Demo = (() => {
           const counts = {};
           mine.forEach((x) => { counts[x.mid] = (counts[x.mid] || 0) + 1; });
           return { list: clone(mine.filter((x) => x.uid === db.me || started(x.mid))), counts };
+        }
+        /* attività dall'orologio: in memoria, con le stesse regole dell'SQL; quelle di esempio si preparano la prima volta */
+        case 'act_list': {
+          if (!isMember(a.p_gid) && !db.admin) fail('Non sei in questo gruppo.');
+          seedActs(a.p_gid);
+          const omit = (o, k) => { if (!o) return o; const c = clone(o); delete c[k]; return c; };
+          return clone((db._acts || []).filter((x) => x.gid === a.p_gid && (!a.p_mid || x.mid === a.p_mid)).map((x) => ({
+            mid: x.mid, uid: x.uid, data: a.p_mid ? x.data : omit(x.data, 'g'),
+            hr: x.uid === db.me || x.pub ? (a.p_mid ? x.hr : omit(x.hr, 's')) : null,
+            pub: !!(x.pub && x.hr), hasHr: !!x.hr, t: x.t,
+          })));
+        }
+        case 'act_set': {
+          if (!isMember(a.p_gid)) fail('Non sei in questo gruppo.');
+          const d = docs.get('g/' + a.p_gid + '/matches/' + a.p_mid);
+          if (!d) fail('La partita non c\'è più.');
+          if (!actPlayed(d, db.me)) fail('L\'attività la carica chi ha giocato la partita.');
+          const data = a.p_data;
+          if (!data || typeof data.km !== 'number' || data.km < 0 || data.km > 40 || (data.vmax != null && (data.vmax < 0 || data.vmax > 45))) fail('Attività non valida.');
+          seedActs(a.p_gid);
+          db._acts = db._acts.filter((x) => !(x.gid === a.p_gid && x.mid === a.p_mid && x.uid === db.me));
+          db._acts.push({ gid: a.p_gid, mid: a.p_mid, uid: db.me, data: clone(data), hr: a.p_hr ? clone(a.p_hr) : null, pub: !!(a.p_pub && a.p_hr), t: Date.now() });
+          return null;
+        }
+        case 'act_vis': {
+          const x = (db._acts || []).find((y) => y.gid === a.p_gid && y.mid === a.p_mid && y.uid === db.me);
+          if (!x) fail('L\'attività non c\'è più.');
+          x.pub = !!(a.p_pub && x.hr); x.t = Date.now();
+          return null;
+        }
+        case 'act_del': {
+          const who = a.p_uid || db.me;
+          if (who !== db.me && !db.admin) fail('L\'attività la elimina chi l\'ha caricata.');
+          db._acts = (db._acts || []).filter((y) => !(y.gid === a.p_gid && y.mid === a.p_mid && y.uid === who));
+          return null;
         }
         case 'invite_code': {
           if (!canManage(a.p_gid)) fail('Il link che fa entrare subito ce l\'hanno gli amministratori del gruppo.');
@@ -2646,6 +3429,49 @@ const Demo = (() => {
     return { blob: new Blob([buf], { type: 'audio/wav' }), wave: wave.slice(0, 40) };
   }
 
+  /* un giocatore con l'orologio: si muove in campo attorno alla sua zona (che sale e scende con il gioco),
+     ogni tanto scatta lungo il campo; il GPS sbaglia di un paio di metri, l'orologio registra velocità e battito.
+     own: la porta che difende (0 o 1, come nel campo geo); torna i punti come li legge Gps.readFile */
+  function demoTrack(o) {
+    const rnd = o.rnd, g = o.geo;
+    const L = g.L, W = g.W;
+    const gauss = () => { let u = 0, v = 0; while (!u) u = rnd(); while (!v) v = rnd(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+    const home = { POR: 0.04, DIF: 0.27, CEN: 0.5, ATT: 0.73 }[o.role] * L;
+    const gk = o.role === 'POR';
+    const laneS = W / 2 + (gk ? 0 : (o.lane || 0) * W * 0.3);
+    const vtop = gk ? 5.2 : 6.6 + rnd() * 1.2;
+    const F = Gps.frameAt(g.c[0], g.c[1]);
+    const ga = g.a * Math.PI / 180, ddx = Math.sin(ga), ddy = Math.cos(ga);
+    let u = home, s = laneS, jU = 0, jS = 0, nx = 0, ny = 0, hr = 92, spr = 0, sU = 0, sS = 0;
+    const ph0 = rnd() * 6.28, per = 50 + rnd() * 40;
+    const out = [];
+    for (let t = 0; t <= o.dur; t++) {
+      const ph = Math.sin(2 * Math.PI * t / per + ph0) + 0.35 * Math.sin(2 * Math.PI * t / (per * 0.37) + ph0 * 2);
+      jU += -jU / 20 + gauss() * 1.6; jS += -jS / 25 + gauss() * 1.4;
+      let tu = home + (gk ? ph * 2 : ph * 0.2 * L) + jU, ts = laneS + jS + (gk ? 0 : ph * 2);
+      if (gk) { tu = Math.max(0.5, Math.min(8, tu)); ts = Math.max(W / 2 - 6, Math.min(W / 2 + 6, ts)); }
+      if (!spr && rnd() < (gk ? 0.002 : 0.006)) {
+        spr = 3 + Math.floor(rnd() * 4);
+        sU = Math.max(1, Math.min(L - 1, u + (u > L / 2 ? -1 : 1) * (18 + rnd() * 12))); sS = Math.max(1, Math.min(W - 1, s + (rnd() - 0.5) * 10));
+      }
+      if (spr) { tu = sU; ts = sS; }
+      tu = Math.max(0.8, Math.min(L - 0.8, tu)); ts = Math.max(0.8, Math.min(W - 0.8, ts));
+      const du = tu - u, ds = ts - s, dd = Math.hypot(du, ds);
+      let v = spr ? Math.min(vtop * (spr > 1 ? 1 : 0.8), dd) : Math.min(4.2, dd * 0.45);
+      if (spr) spr--;
+      if (dd < 0.3) v = 0;
+      if (dd > 0) { u += du / dd * Math.min(v, dd); s += ds / dd * Math.min(v, dd); }
+      nx = 0.92 * nx + gauss() * 0.55; ny = 0.92 * ny + gauss() * 0.55;
+      hr += (Math.min(188, 116 + 14 * v + (gk ? -14 : 6)) - hr) * 0.08 + gauss() * 0.8;
+      /* dal campo (porta difesa in fondo) al mondo */
+      const uu = o.own === 1 ? L - u : u, sw = o.own === 1 ? W - s : s;
+      const px = (uu - L / 2) * ddx - (sw - W / 2) * ddy + nx, py = (uu - L / 2) * ddy + (sw - W / 2) * ddx + ny;
+      const [la, lo] = F.ll(px, py);
+      out.push({ t: o.t0 + t * 1000, la, lo, hr: o.hr ? Math.round(hr) : null, sp: Math.max(0, v + gauss() * 0.12), di: null });
+    }
+    return out;
+  }
+
   function mulberry32(a) {
     return function () {
       a |= 0; a = (a + 0x6d2b79f5) | 0;
@@ -2825,6 +3651,11 @@ const Demo = (() => {
 
     // partite giocate, dalla più vecchia
     const p3 = played({ mid: 'm_demo_p3', daysAgo: 22, time: '21:00', field: 'Centro Sportivo Montepertico', fid: 'montepertico', format: 8, who: [...Array(16).keys()], score: [4, 6], unassigned: 1, resBy: 2 });
+    {
+      const geoP3 = { c: [44.12575, 9.84304], a: 112, L: 64, W: 40, src: 'auto', n: 5 };
+      geoP3.ag = Gps.agFor(geoP3, 'a', 1);
+      db.put(GP + 'matches/m_demo_p3', Object.assign({}, p3.m, { geo: geoP3 }));
+    }
     voteWeighted('m_demo_p3', p3.ids.slice(0, 12), p3.ids, p3.m.result.ev);
 
     const p2 = played({ mid: 'm_demo_p2', daysAgo: 15, time: '20:30', field: 'Centro Sportivo A. Montagna', fid: 'montagna', format: 5, who: [0, 1, 2, 3, 4, 6, 8, 10, 11, 13], score: [5, 5], resBy: 0 });
@@ -2837,8 +3668,16 @@ const Demo = (() => {
     }
 
     const p1 = played({ mid: 'm_demo_p1', daysAgo: 8, time: '21:00', field: 'Centro Sportivo Le Giraffe', fid: 'le-giraffe', format: 7, who: [...Array(14).keys()], score: [7, 6], og: 1, resBy: 6 });
-    db.put(GP + 'matches/m_demo_p1', Object.assign({}, p1.m, { colors: { a: 'bianco', b: 'nero' }, teamMode: 'auto' }));
+    /* il campo di Le Giraffe com'è stato stimato dalle attività; la squadra A difendeva la porta 0 */
+    const geoP1 = { c: [44.11342, 9.80819], a: 38, L: 56, W: 34, src: 'auto', n: 8 };
+    geoP1.ag = Gps.agFor(geoP1, 'a', 0);
+    db.put(GP + 'matches/m_demo_p1', Object.assign({}, p1.m, { colors: { a: 'bianco', b: 'nero' }, teamMode: 'auto', geo: geoP1 }));
     voteWeighted('m_demo_p1', p1.ids.filter((_, k) => k % 4 !== 3), p1.ids, p1.m.result.ev);
+    /* chi ha giocato con l'orologio (Luca no: può provare a caricare la sua); il battito visibile per alcuni */
+    db.demoActs = [
+      { mid: 'm_demo_p1', who: [1, 2, 3, 5, 6, 8, 10, 12].map((i) => ids[i]), pub: [2, 8, 12].map((i) => ids[i]), noHr: [ids[10]] },
+      { mid: 'm_demo_p3', who: [1, 4, 7, 9, 11].map((i) => ids[i]), pub: [4].map((i) => ids[i]), noHr: [] },
+    ];
 
     // ieri sera: MVP ancora aperto e risultato da inserire
     const py = played({ mid: 'm_demo_y', daysAgo: 1, time: '21:00', field: 'Centro Sportivo Le Giraffe', fid: 'le-giraffe', format: 7, who: [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 15], score: null, by: 1 });
@@ -3062,8 +3901,14 @@ const Ctx = createContext(null);
    A ogni modifica dell'app: alza APP_VER (anno.mese.giorno, poi .2, .3… se escono più versioni nello stesso giorno)
    e scrivi in cima a NOVITA cosa cambia per chi gioca. Il service worker legge APP_VER per l'avviso «Aggiorna»;
    le prove automatiche controllano che la prima voce di NOVITA abbia la stessa versione. */
-const APP_VER = '2026.11.6';
+const APP_VER = '2026.11.30';
 const NOVITA = [
+  { v: '2026.11.30', d: '30 novembre 2026', items: [
+    'Corsa e mappa termica: se giochi con un orologio GPS (Garmin e altri), dopo la partita carica l\'attività dai Dettagli. L\'app calcola chilometri, velocità massima, scatti, minuti in campo e la tua mappa termica.',
+    'Il battito lo vedi solo tu, finché non spunti «Fai vedere il battito ai compagni». La traccia GPS resta sul telefono: si salvano solo i numeri e la mappa.',
+    'Il campo si ricava dalle attività di tutti e chiunque può sistemarlo a mano. Con più attività c\'è anche la mappa delle due squadre.',
+    'Nello Storico, le classifiche dei chilometri e della velocità; nel profilo, la tua corsa.',
+  ] },
   { v: '2026.11.6', d: '6 novembre 2026', items: [
     'L\'app si apre subito, anche con poca rete: parte con la versione che hai sul telefono e intanto controlla se ce n\'è una nuova. Quando è pronta compare in alto la barra «Aggiorna».',
     'Nel menu ci sono queste Novità e, in fondo, la versione dell\'app. In Impostazioni puoi anche cercare gli aggiornamenti a mano.',
@@ -3349,6 +4194,9 @@ const ICONS = {
   euro: '<path d="M17.5 6.2A7 7 0 1 0 17.5 17.8"/><path d="M4 10h9M4 14h9"/>',
   qr: '<rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1.2"/><path d="M14 14h2.5v2.5M20.5 14v.01M14 20.5h.01M17 17.5v3h3.5v-3H19"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2"/>',
+  watch: '<rect x="6" y="6.5" width="12" height="11" rx="3"/><path d="M8.8 6.5 9.6 2.5h4.8l.8 4M8.8 17.5l.8 4h4.8l.8-4"/><path d="M12 9.6V12l1.7 1.1"/>',
+  upload: '<path d="M12 15.5V3.5"/><path d="m7.5 8 4.5-4.5L16.5 8"/><path d="M5 20.5h14"/>',
+  rotate: '<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20.2 3.8v4.6h-4.6"/>',
   medal: '<circle cx="12" cy="15" r="5.5"/><path d="m8.2 3.5 2.3 6.2M15.8 3.5l-2.3 6.2M6.5 3.5h4M13.5 3.5h4"/><path d="m12 12.6.8 1.6 1.7.2-1.3 1.2.3 1.7-1.5-.8-1.5.8.3-1.7-1.3-1.2 1.7-.2Z"/>',
 };
 function Icon({ n, s, fill }) {
@@ -7720,6 +8568,7 @@ function RecentGames({ s }) {
 function PlayerSections({ p, r, s }) {
   return html`
     <section class="sec"><h2 class="h3">Partite</h2><${MatchStatTiles} s=${s} /></section>
+    <${ActProfile} pid=${p.id} />
     <${BadgeSection} pid=${p.id} />
     <${MaglieSection} pid=${p.id} />
     <section class="sec"><h2 class="h3">Compagni più affiatati</h2><${AffinityList} pid=${p.id} /></section>
@@ -8096,10 +8945,14 @@ function HomeScreen() {
   const bookTodo = C.me && C.canWrite ? upcoming.filter((m) => m.by === C.uid && !bookedOf(m) && dayDiff(m) <= 3).slice(0, 2) : [];
   /* pronostico da fare: a squadre fatte, prima dell'inizio */
   const predTodo = C.me && C.canWrite && C.preds && C.preds.ok ? upcoming.filter((m) => predOpen(m) && m.teams && (m.teams.a || []).length && (m.teams.b || []).length && !myPred(C, m.id)).slice(0, 2) : [];
+  /* attività dall'orologio: solo a chi ne ha già caricata una (ha l'orologio), per le partite degli ultimi 4 giorni */
+  const actList = C.acts && C.acts.ok ? C.acts.list : [];
+  const actTodo = C.me && C.canWrite && actList.some((x) => x.uid === C.uid)
+    ? played.filter((m) => iPlayed(m) && Date.now() - mEnd(m) < RECAP_DAYS * 86400000 && !actList.some((x) => x.mid === m.id && x.uid === C.uid)).slice(0, 1) : [];
 
   /* le sezioni, nell'ordine scelto in Impostazioni (Da fare e In programma ci sono sempre) */
   const secs = {
-    todo: (recaps.length > 0 || mvpTodo.length > 0 || resTodo.length > 0 || pollTodo.length > 0 || invites.length > 0 || debts.length > 0 || colls.length > 0 || bookTodo.length > 0 || predTodo.length > 0 || C.badges.requests > 0 || C.badges.friends > 0) && html`<section class="sec">
+    todo: (recaps.length > 0 || mvpTodo.length > 0 || resTodo.length > 0 || pollTodo.length > 0 || invites.length > 0 || debts.length > 0 || colls.length > 0 || bookTodo.length > 0 || predTodo.length > 0 || actTodo.length > 0 || C.badges.requests > 0 || C.badges.friends > 0) && html`<section class="sec">
       <h2 class="h3">Da fare</h2>
       <div class="cards">
         ${recaps.map(({ m, left }) => html`<${TodoCard} key=${'rc' + m.id} icon="star" title=${'Partita di ' + dayShort(m).toLowerCase() + ': com\'è andata?'} text=${cap1(joinE(left))} onClick=${() => C.go({ t: 'recap', id: m.id })} />`)}
@@ -8113,6 +8966,7 @@ function HomeScreen() {
         ${C.badges.requests > 0 && html`<${TodoCard} icon="users" title=${plural(C.badges.requests, 'richiesta', 'richieste') + ' per entrare nel gruppo'} text="Accetta o rifiuta chi vuole giocare con voi" onClick=${() => C.go({ t: 'group' })} />`}
         ${mvpTodo.map((m) => { const mv = C.stats.mvps[m.id]; return html`<${TodoCard} key=${'v' + m.id} icon="trophy" title=${'Vota l\'MVP di ' + dayShort(m).toLowerCase()} text=${'Si chiude tra ' + fmtLeft(mv.closesAt - Date.now()) + ' · hanno votato ' + mv.nVoted + ' su ' + mv.nEligible} onClick=${() => C.go({ t: 'mvp', id: m.id })} />`; })}
         ${resTodo.map((m) => html`<${TodoCard} key=${'r' + m.id} icon="ball" title=${'Risultato di ' + dayShort(m).toLowerCase()} text="Scrivi il punteggio" onClick=${() => C.go({ t: 'result', id: m.id })} />`)}
+        ${actTodo.map((m) => html`<${TodoCard} key=${'w' + m.id} icon="watch" title=${'La tua corsa di ' + dayShort(m).toLowerCase()} text="Carica l'attività dell'orologio: chilometri e mappa termica" onClick=${() => C.go({ t: 'match', id: m.id })} />`)}
       </div>
     </section>`,
     polls: polls.length > 0 && html`<section class="sec">
@@ -8476,6 +9330,8 @@ function MatchScreen({ id }) {
 
       ${(phase === 'toclose' || dayDiff(m) === 0 || Object.values(cassaOf(m).paid || {}).some((x) => x && x.t)) && html`<${CassaSection} m=${m} />`}
 
+      ${phase === 'toclose' && html`<${ActSection} m=${m} />`}
+
       ${(open || phase === 'toclose') && html`<button class="card" style="text-align:left" onClick=${() => setTab('pitch')}>
         <div class="hs-12"><${Icon} n="pitch" /><div class="grow"><div class="h3">Squadre in campo</div><div class="small muted">${hasLineup ? `${teamName(m, 'a')} ${D.A.length} · ${teamName(m, 'b')} ${D.B.length}` : D.T && D.T.source === 'waiting' ? `Mancano ${plural(D.T.missing, 'giocatore', 'giocatori')}` : pick ? 'Ognuno sceglie la sua squadra' : 'Ancora da fare'}</div></div><${Icon} n="chev" /></div>
       </button>`}
@@ -8598,6 +9454,8 @@ function PlayedSections({ m }) {
           </div>
         </div>`}
     </section>
+
+    <${ActSection} m=${m} />
 
     <${PredResults} m=${m} />
 
@@ -11573,13 +12431,20 @@ const METRICS = [
   { k: 'pres', l: 'Presenze', one: 'presenza', many: 'presenze' },
   { k: 'og', l: 'Autogol', one: 'autogol', many: 'autogol' },
   { k: 'pron', l: 'Pronostici' },
+  /* dalle attività dell'orologio: compaiono quando qualcuno ne ha caricata una */
+  { k: 'km', l: 'Km', act: true },
+  { k: 'vel', l: 'Velocità', act: true },
 ];
 
 function Leaderboard() {
   const C = useContext(Ctx);
   const [k, setK] = useState(() => { const v = storicoMetric || 'g'; storicoMetric = null; return v; });
+  const mets = METRICS.filter((x) => !x.act || (C.acts && C.acts.ok && C.acts.list.length > 0));
   const met = METRICS.find((x) => x.k === k);
-  if (k === 'pron') return html`<div class="stack"><div class="seg-scroll"><${Seg} value=${k} onChange=${setK} options=${METRICS.map((x) => ({ v: x.k, l: x.l }))} /></div><${PredBoard} /></div>`;
+  const segOpts = mets.map((x) => ({ v: x.k, l: x.l }));
+  const segCls = mets.length > 6 ? 'seg-scroll wide' : 'seg-scroll';
+  if (k === 'pron') return html`<div class="stack"><div class=${segCls}><${Seg} value=${k} onChange=${setK} options=${segOpts} /></div><${PredBoard} /></div>`;
+  if (k === 'km' || k === 'vel') return html`<div class="stack"><div class=${segCls}><${Seg} value=${k} onChange=${setK} options=${segOpts} /></div><${ActBoard} k=${k} /></div>`;
   const rows = C.players
     .map((p) => ({ p, s: C.stats.byPlayer[p.id] }))
     .filter((x) => x.s && x.s[k] > 0)
@@ -11596,7 +12461,7 @@ function Leaderboard() {
   const podOrder = podium.length === 3 ? [podium[1], podium[0], podium[2]] : podium.length === 2 ? [podium[1], podium[0]] : podium;
   const MEDAL = { 1: 'gold', 2: 'silver', 3: 'bronze' };
   return html`<div class="stack">
-    <div class="seg-scroll"><${Seg} value=${k} onChange=${setK} options=${METRICS.map((x) => ({ v: x.k, l: x.l }))} /></div>
+    <div class=${segCls}><${Seg} value=${k} onChange=${setK} options=${segOpts} /></div>
     ${rows.length ? html`<div class="card pad0">
       <div class=${'podium n' + podOrder.length}>${podOrder.map(({ x, pos: ps, slot }) => html`<button key=${x.p.id} type="button" class=${'pod s' + slot + ' ' + (MEDAL[ps] || 'bronze')} onClick=${() => C.go({ t: 'player', id: x.p.id })} aria-label=${ps + '° ' + dispName(x.p) + ', ' + plural(x.s[k], met.one, met.many)}>
         ${slot === 0 && html`<span class="pod-crown" aria-hidden="true">👑</span>`}
@@ -11998,6 +12863,571 @@ function StoricoScreen() {
 }
 
 /* ============================================================
+   APP: attività dall'orologio. Chi ha giocato carica il file del suo orologio (Garmin e simili):
+   il telefono lo legge (Gps, più sopra) e salva chilometri, velocità massima, scatti, minuti in campo,
+   battito e mappa termica. La traccia GPS non esce dal telefono.
+   Il battito lo vede solo chi l'ha caricato, finché non sceglie di mostrarlo ai compagni.
+   Il campo (centro, direzione, misure) e la porta di ogni squadra stanno nella partita (geo):
+   si stimano dalle attività caricate, chiunque nel gruppo li può sistemare a mano e valgono per tutti.
+   Servono aggiornamento-attivita.sql e le sue funzioni (act_list, act_set, act_vis, act_del):
+   senza, la sezione non compare (agli amministratori dell'app un avviso).
+   ============================================================ */
+const ACT_HOWTO = 'Da Garmin Connect, sul sito connect.garmin.com (si apre anche dal browser del telefono): apri l\'attività, tocca l\'ingranaggio ⚙️ e «Esporta originale». Arriva uno .zip: caricalo così com\'è. Da Strava, sul sito: attività, ⋯, «Esporta GPX». Vanno bene anche i file .FIT, .GPX e .TCX di altri orologi e app.';
+const kmTxt = (v) => (Math.round(numOr(v, 0) * 100) / 100).toFixed(2).replace('.', ',');
+const minOf = (s) => Math.round(numOr(s, 0) / 60);
+/* il file appena caricato e non ancora salvato (con le scelte fatte): resta mentre si sistema il campo,
+   e la pagina del campo mostra anche i suoi punti */
+let ACT_DRAFT = null;
+
+/* squadra e ruolo di un giocatore in una partita (squadre finali, poi quelle fatte prima, poi la squadra scelta) */
+function sideIn(m, uid) {
+  const f = m && m.final;
+  if (f && (f.a || []).includes(uid)) return 'a';
+  if (f && (f.b || []).includes(uid)) return 'b';
+  const t = m && m.teams;
+  if (t && (t.a || []).includes(uid)) return 'a';
+  if (t && (t.b || []).includes(uid)) return 'b';
+  const r = m && m.rsvp && m.rsvp[uid];
+  return r && (r.side === 'a' || r.side === 'b') ? r.side : null;
+}
+function roleIn(m, uid, C) {
+  const r = (m && m.final && m.final.roles && m.final.roles[uid]) || (m && m.teams && m.teams.roles && m.teams.roles[uid]);
+  if (ROLES.includes(r)) return r;
+  const p = C && C.playersById[uid];
+  return p && ROLES.includes(p.role) ? p.role : null;
+}
+/* battito massimo stimato dall'età (Tanaka: 208 − 0,7 × età); conta solo se è più alto di quello registrato */
+const hrRefOf = (p) => { const a = ageOf(p); return a ? Math.round(208 - 0.7 * a) : 0; };
+const geoOk = (g) => !!(g && Array.isArray(g.c) && g.c.length === 2 && isFinite(g.c[0]) && isFinite(g.c[1]) && isFinite(g.a) && g.L > 5 && g.W > 5);
+/* lo stesso campo usato in un'altra partita: fatto a mano, o stimato da almeno 4 attività */
+const pitchKey = (m) => (m && (m.fid || normTxt(m.field || ''))) || '';
+function priorGeo(m, C) {
+  const k = pitchKey(m);
+  if (!k) return null;
+  const t = mStart(m);
+  const cands = C.matches.filter((x) => x.id !== m.id && pitchKey(x) === k && geoOk(x.geo) && (x.geo.src === 'man' || numOr(x.geo.n, 0) >= 4));
+  if (!cands.length) return null;
+  cands.sort((x, y) => (y.geo.src === 'man') - (x.geo.src === 'man') || Math.abs(mStart(x) - t) - Math.abs(mStart(y) - t));
+  const g = cands[0].geo;
+  return { c: g.c, a: g.a, L: g.L, W: g.W, src: g.src === 'man' ? 'man' : 'auto', n: numOr(g.n, 0) };
+}
+/* il campo per disegnare: quello della partita, o stimato dalle attività caricate */
+function geoFor(m, list) {
+  if (geoOk(m && m.geo)) return m.geo;
+  const ds = (list || []).map((x) => x.data).filter((d) => d && d.g);
+  return ds.length ? Gps.fieldFrom(ds, Number(m && m.format) || 7) : null;
+}
+/* il campo da salvare nella partita dopo una nuova attività: si ristima con tutte (se nessuno l'ha sistemato a mano)
+   e, se non si sapeva, si segna la porta della squadra A (un punto: vale anche se il campo poi si sposta un po') */
+function geoAfterSave(m, r, own, side, datas, uid) {
+  const g0 = geoOk(m.geo) ? m.geo : null;
+  let base;
+  /* si tiene quello che c'è se l'ha sistemato qualcuno a mano o se è stimato da più attività di adesso */
+  if (g0 && (g0.src === 'man' || numOr(g0.n, 0) >= datas.length)) base = g0;
+  else if (r.from === 'prior') base = r.geo;
+  else base = Gps.fieldFrom(datas, Number(m.format) || 7) || r.geo;
+  const ag = g0 && Array.isArray(g0.ag) ? g0.ag : side ? Gps.agFor(r.geo, side, own) : null;
+  return { c: base.c, a: base.a, L: base.L, W: base.W, src: base.src === 'man' ? 'man' : 'auto', n: numOr(base.n, datas.length), ag, by: uid, t: Date.now() };
+}
+const geoLine = (m) => {
+  const g = m.geo;
+  if (!geoOk(g)) return 'Campo stimato dalle attività';
+  if (g.src === 'man') return 'Campo sistemato a mano';
+  return numOr(g.n, 1) >= 3 ? 'Campo stimato dalle attività' : 'Campo stimato da ' + plural(numOr(g.n, 1), 'attività', 'attività') + ': si precisa con le altre';
+};
+/* le attività di una partita, con le mappe (si chiedono al database quando servono) */
+function useMatchActs(mid) {
+  const C = useContext(Ctx);
+  useEffect(() => { if (mid && C.gid) C.loadActMatch(mid); }, [mid, C.gid]);
+  const x = C.actFull && C.actFull[mid];
+  return x && x.gid === C.gid ? x : null;
+}
+/* le porte al contrario: la porta della squadra A diventa l'altra (per tutta la partita) */
+async function flipGoals(C, m, geo) {
+  if (!geoOk(geo)) return;
+  const aEnd = Array.isArray(geo.ag) ? Gps.endOf(geo, 'a') : 0;
+  const ag = Gps.agFor(geo, 'a', 1 - aEnd);
+  const ok = await C.act.updateMatch(m.id, { geo: { c: geo.c, a: geo.a, L: geo.L, W: geo.W, src: geo.src === 'man' ? 'man' : 'auto', n: numOr(geo.n, 0), ag, by: C.uid, t: Date.now() } });
+  if (ok) C.flash('Campo girato: vale per tutti in questa partita');
+}
+
+/* ---------- la mappa termica sul campo ---------- */
+/* da trasparente a giallo, arancio e rosso: si legge su tutti gli stili del campo */
+const HEAT_RAMP = [[0.06, 255, 245, 160, 0], [0.16, 255, 236, 130, 0.34], [0.34, 254, 196, 79, 0.6], [0.56, 253, 141, 60, 0.76], [0.78, 236, 70, 34, 0.86], [1, 180, 10, 38, 0.92]];
+function heatColor(t) {
+  if (!(t > 0.06)) return null;
+  for (let i = 1; i < HEAT_RAMP.length; i++) {
+    const b = HEAT_RAMP[i];
+    if (t <= b[0]) {
+      const a = HEAT_RAMP[i - 1], k = (t - a[0]) / (b[0] - a[0]);
+      return [0, 1, 2, 3].map((j) => a[j + 1] + (b[j + 1] - a[j + 1]) * k);
+    }
+  }
+  return HEAT_RAMP[HEAT_RAMP.length - 1].slice(1);
+}
+function heatUrl(dens, gamma) {
+  try {
+    const gm = gamma || 0.8;
+    const NX = Gps.NX, NY = Gps.NY;
+    const small = document.createElement('canvas');
+    small.width = NX; small.height = NY;
+    const sx = small.getContext('2d');
+    const img = sx.createImageData(NX, NY);
+    for (let i = 0; i < NX * NY; i++) {
+      const c = heatColor(Math.pow(dens[i], gm));
+      if (!c) continue;
+      img.data[i * 4] = c[0]; img.data[i * 4 + 1] = c[1]; img.data[i * 4 + 2] = c[2]; img.data[i * 4 + 3] = Math.round(c[3] * 255);
+    }
+    sx.putImageData(img, 0, 0);
+    const big = document.createElement('canvas');
+    big.width = NX * 4; big.height = NY * 4;
+    const bx = big.getContext('2d');
+    bx.imageSmoothingEnabled = true;
+    try { bx.imageSmoothingQuality = 'high'; } catch (e) { /* non supportato */ }
+    bx.drawImage(small, 0, 0, big.width, big.height);
+    return big.toDataURL('image/png');
+  } catch (e) { return null; }
+}
+/* il campo nello stile scelto, con sopra la mappa: in basso la porta difesa, si attacca verso l'alto */
+function HeatPitch({ list, geo, own, label, bottom, idp, gamma }) {
+  const C = useContext(Ctx);
+  const cs = campoOf(C.campo);
+  const sig = list.map((a) => (a.uid || '') + ':' + (a.t || '') + ':' + ((a.data && a.data.o) || []).join('/') + ':' + ((a.data && a.data.g && a.data.g.d) || '')).join(',');
+  const gsig = geo ? [geo.c[0], geo.c[1], geo.a, geo.L, geo.W].join(',') : '';
+  const url = useMemo(() => (geo ? heatUrl(Gps.density(list, geo, own), gamma) : null), [sig, gsig, own]);
+  return html`<div class="pitch-wrap heat-wrap">
+    <svg class=${'pitch st-' + cs.v} viewBox="0 0 100 160" role="img" aria-label=${label}>
+      <${PitchLayers} cs=${cs} id=${idp || 'hm'} part="all" grain />
+      ${url && html`<image class="heat-img" href=${url} x="0" y="0" width="100" height="160" preserveAspectRatio="none" />`}
+      <g class="heat-lbl" aria-hidden="true">
+        <path d="M50 26.5v-9M46.8 20.7 50 17.5l3.2 3.2" />
+        <text x="50" y="31">attacco</text>
+        ${bottom && html`<text x="50" y="134.6">${bottom}</text>`}
+      </g>
+    </svg>
+    <${CampoBtn} />
+  </div>`;
+}
+
+/* ---------- numeri dell'attività ---------- */
+function ActTiles({ d }) {
+  return html`<div class="stats act-tiles">
+    <div class="stat"><b class="num">${kmTxt(d.km)}</b><span>km in campo</span></div>
+    <div class="stat"><b class="num">${f1(numOr(d.vmax, 0))}</b><span>km/h, velocità massima</span></div>
+    <div class="stat"><b class="num">${numOr(d.spr, 0)}</b><span>${numOr(d.spr, 0) === 1 ? 'scatto' : 'scatti'} sopra i 18 km/h</span></div>
+    <div class="stat"><b class="num">${minOf(d.dur)}</b><span>minuti in campo</span></div>
+    <div class="stat"><b class="num">${d.dur > 0 ? Math.round(numOr(d.km, 0) * 1000 / (d.dur / 60)) : '–'}</b><span>metri al minuto</span></div>
+    <div class="stat"><b class="num">${d.hi != null ? kmTxt(d.hi) : '–'}</b><span>km di corsa veloce, sopra i 14 km/h</span></div>
+  </div>`;
+}
+const HR_ZONES = [{ l: 'Riscaldamento', p: 'sotto il 60%' }, { l: 'Facile', p: '60-70%' }, { l: 'Aerobica', p: '70-80%' }, { l: 'Soglia', p: '80-90%' }, { l: 'Massimo', p: 'oltre il 90%' }];
+function HrLine({ s }) {
+  const v = (s || []).filter((x) => typeof x === 'number');
+  if (v.length < 3) return null;
+  const lo = Math.min(...v) - 4, hi = Math.max(...v) + 4;
+  const n = s.length;
+  let d = '', pen = false;
+  s.forEach((x, i) => {
+    if (typeof x !== 'number') { pen = false; return; }
+    const X = (i / Math.max(1, n - 1)) * 100, Y = 30 - ((x - lo) / (hi - lo)) * 28;
+    d += (pen ? 'L' : 'M') + X.toFixed(1) + ' ' + Y.toFixed(1);
+    pen = true;
+  });
+  return html`<svg class="hr-line" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true"><path d=${d} /></svg>`;
+}
+function HrBlock({ hr, mine, pub, onPub, busy }) {
+  const z = Array.isArray(hr.z) ? hr.z : [];
+  const tot = z.reduce((a, b) => a + numOr(b, 0), 0) || 1;
+  return html`<section class="sec">
+    <div class="sec-h"><h2 class="h3">Battito</h2>${mine && html`<span class=${'chip' + (pub ? ' ok' : '')}><${Icon} n=${pub ? 'users' : 'lock'} s="14" /> ${pub ? 'Lo vedono i compagni' : 'Lo vedi solo tu'}</span>`}</div>
+    <div class="card stack">
+      <div class="stats">
+        <div class="stat"><b class="num">${numOr(hr.avg, 0)}</b><span>battiti al minuto, di media</span></div>
+        <div class="stat"><b class="num">${numOr(hr.max, 0)}</b><span>il più alto</span></div>
+        <div class="stat"><b class="num">${hr.ref ? Math.round(numOr(hr.avg, 0) / hr.ref * 100) + '%' : '–'}</b><span>del massimo, di media</span></div>
+      </div>
+      ${Array.isArray(hr.s) && html`<${HrLine} s=${hr.s} />`}
+      ${z.length === 5 && html`<div class="hrz" role="img" aria-label=${'Tempo nelle zone: ' + HR_ZONES.map((x, i) => x.l + ' ' + Math.round(z[i] / tot * 100) + '%').join(', ')}>
+        ${z.map((x, i) => (x > 0 ? html`<i key=${i} class=${'z' + (i + 1)} style=${'flex-grow:' + x}></i>` : null))}
+      </div>
+      <div class="hrz-l">${HR_ZONES.map((x, i) => html`<span key=${i}><i class=${'z' + (i + 1)}></i>${x.l} <b class="num">${Math.round(z[i] / tot * 100)}%</b></span>`)}</div>`}
+      ${mine && onPub && html`<label class="check"><input type="checkbox" checked=${!!pub} disabled=${busy} onChange=${(e) => onPub(e.target.checked)} /><span>Fai vedere il battito ai compagni</span></label>`}
+      ${mine && html`<div class="tiny faint">Le zone sono in percentuale del tuo battito massimo (${numOr(hr.ref, 0)}, il più alto tra quello registrato e quello stimato dall'età). ${pub ? '' : 'Finché non lo spunti, il battito non lo vede nessun altro.'}</div>`}
+    </div>
+  </section>`;
+}
+
+/* ---------- caricare il file ---------- */
+function ActUpload({ m, cls, label, onFile }) {
+  const C = useContext(Ctx);
+  const ref = useRef(null);
+  const got = (f) => { if (onFile) onFile(f); else C.go({ t: 'actNew', mid: m.id, file: f }); };
+  return html`<button type="button" class=${'btn ' + (cls || '')} onClick=${() => ref.current && ref.current.click()}><${Icon} n="upload" s="16" /> ${label || 'Carica il file dell\'orologio'}</button>
+    <input ref=${ref} type="file" hidden class="act-file" onChange=${(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ''; if (f) got(f); }} />`;
+}
+function ActRow({ a, m }) {
+  const C = useContext(Ctx);
+  const p = C.playersById[a.uid];
+  const d = a.data || {};
+  const bits = [kmTxt(d.km) + ' km', f1(numOr(d.vmax, 0)) + ' km/h', plural(numOr(d.spr, 0), 'scatto', 'scatti')];
+  return html`<button class="row tap act-row" style="padding:10px 14px" onClick=${() => C.go({ t: 'act', mid: m.id, uid: a.uid })}>
+    <${Avatar} p=${p} size=${34} />
+    <span class="row-main"><span class="row-t"><span class="ell">${p ? dispName(p) : 'Ex giocatore'}</span>${a.uid === C.uid && html`<span class="chip ok">Tu</span>`}</span><span class="row-s">${bits.join(' · ')}</span></span>
+    ${a.hr && a.hr.avg ? html`<span class="chip hr num"><${Icon} n="heart" s="14" />${a.hr.avg}</span>` : null}
+    <${Icon} n="chev" />
+  </button>`;
+}
+
+/* ---------- nei Dettagli della partita ---------- */
+function ActSection({ m }) {
+  const C = useContext(Ctx);
+  const A = C.acts;
+  if (!A) return null;
+  if (!A.ok) {
+    return C.isAdmin && !C.demo ? html`<section class="sec"><h2 class="h3">Corsa e mappa termica</h2>
+      <div class="card small muted">Per caricare le attività dell'orologio va aggiornato il database su Supabase (aggiornamento-attivita.sql).</div></section>` : null;
+  }
+  const rows = A.list.filter((x) => x.mid === m.id).sort((x, y) => numOr(y.data && y.data.km, 0) - numOr(x.data && x.data.km, 0));
+  const mine = rows.find((x) => x.uid === C.uid);
+  const canUp = C.canWrite && !!C.me && !mine && iPlayedIn(m, C);
+  if (!rows.length && !canUp) return null;
+  return html`<section class="sec act-sec">
+    <div class="sec-h"><h2 class="h3">Corsa e mappa termica</h2>${rows.length > 0 && html`<span class="chip num">${rows.length}</span>`}</div>
+    ${canUp && html`<div class="card stack-8">
+      <div class="hs-12"><${Icon} n="watch" /><div class="grow"><div class="h3">Hai giocato con l'orologio?</div><div class="small muted">Carica l'attività: chilometri, velocità massima, scatti, battito e la tua mappa in campo.</div></div></div>
+      <${ActUpload} m=${m} cls="primary" />
+      <details class="act-how"><summary class="small">Dove trovo il file?</summary><p class="small muted">${ACT_HOWTO}</p></details>
+    </div>`}
+    ${rows.length > 0 && html`<div class="card pad0 divided">${rows.map((a) => html`<${ActRow} key=${a.uid} a=${a} m=${m} />`)}</div>`}
+    ${rows.length > 1 && html`<button class="btn block" onClick=${() => C.go({ t: 'actTeam', mid: m.id })}><${Icon} n="users" s="16" /> Mappa delle squadre</button>`}
+    ${rows.length > 0 && html`<div class="tiny faint">${geoLine(m)}.${C.canWrite ? html` <button class="link tiny-link" onClick=${() => C.go({ t: 'actField', mid: m.id })}>Sistema il campo</button>` : ''}</div>`}
+  </section>`;
+}
+
+/* ---------- l'attività appena letta: anteprima, battito privato o no, porta giusta, Salva ---------- */
+const ACT_ERR = {
+  format: 'Questo file non si legge. Servono il file dell\'attività: lo .zip o il .FIT di Garmin, oppure un .GPX o un .TCX.',
+  zip: 'Su questo telefono lo .zip non si apre: aprilo tu e carica il file .fit che c\'è dentro.',
+  zipempty: 'Nello .zip non c\'è un\'attività (.fit, .gpx o .tcx).',
+  big: 'Il file è troppo grande (più di 40 MB): è proprio un\'attività?',
+  empty: 'Il file è vuoto.',
+  nogps: 'Nell\'attività non c\'è la posizione GPS. La prossima volta avviala all\'aperto con il GPS acceso, per esempio come corsa (non al chiuso o tapis roulant).',
+  short: 'Nel campo risultano meno di 8 minuti: è il file giusto?',
+};
+function ActNewScreen({ mid, file }) {
+  const C = useContext(Ctx);
+  const m = C.matchesById[mid];
+  const full = useMatchActs(mid);
+  const keep = ACT_DRAFT && ACT_DRAFT.mid === mid && ACT_DRAFT.file === file ? ACT_DRAFT : null;
+  const [parsed, setParsed] = useState(keep ? keep.parsed : null);
+  const [rerr, setRerr] = useState(null);
+  const [any, setAny] = useState(keep ? !!keep.any : false);
+  const [flip, setFlip] = useState(keep ? !!keep.flip : false);
+  const [pub, setPub] = useState(keep ? !!keep.pub : false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (parsed) return undefined;
+    let dead = false;
+    Gps.readFile(file).then((x) => { if (!dead) setParsed(x); }, (e) => { if (!dead) setRerr(e && e.gps ? e : { code: 'format' }); });
+    return () => { dead = true; };
+  }, [file]);
+  const others = full ? full.list.filter((x) => x.uid !== C.uid && x.data && x.data.g).map((x) => x.data) : null;
+  const side = m ? sideIn(m, C.uid) : null;
+  const res = useMemo(() => {
+    if (!parsed || !m || !others) return null;
+    try {
+      return { r: Gps.analyze(parsed, { start: mStart(m), fmt: Number(m.format) || 5, role: roleIn(m, C.uid, C), geo: geoOk(m.geo) ? m.geo : null, prior: priorGeo(m, C), others, any, hrRef: hrRefOf(C.me) }) };
+    } catch (e) { return { e: e && e.gps ? e : { code: 'format' } }; }
+  }, [parsed, m && JSON.stringify(m.geo || null), !!others, others && others.length, any]);
+  useEffect(() => { ACT_DRAFT = { mid, file, parsed, any, flip, pub, data: res && res.r ? res.r.data : null }; }, [parsed, any, flip, pub, res]);
+  const back = () => { ACT_DRAFT = null; C.back(); };
+  if (!m) return html`<${Page} title="La tua attività" onBack=${back}><div class="card empty">Partita non trovata.</div><//>`;
+  const sub = dayLong(m) + ' · ' + (m.field || 'campo da definire');
+  const err = rerr || (res && res.e);
+  if (err) {
+    const when = err.code === 'time' && err.first ? fmtWhen(err.first) : '';
+    return html`<${Page} title="La tua attività" sub=${sub} onBack=${back}>
+      <div class="card stack">
+        <div class="hs-12"><${Icon} n="warn" /><div class="grow h3">${err.code === 'time' ? 'Non sembra di questa partita' : 'Non riesco a usare questo file'}</div></div>
+        <p class="muted">${err.code === 'time' ? 'L\'attività inizia ' + when.charAt(0).toLowerCase() + when.slice(1) + ', la partita era ' + dayLong(m).toLowerCase() + (m.time ? ' alle ' + m.time : '') + '. Se l\'orario della partita era un altro, usala lo stesso.' : ACT_ERR[err.code] || 'Non sono riuscito a leggere l\'attività.'}</p>
+        ${err.code === 'time' && html`<button class="btn primary" onClick=${() => setAny(true)}>È questa: usala lo stesso</button>`}
+        <${ActUpload} m=${m} label="Scegli un altro file" onFile=${(f) => { ACT_DRAFT = null; C.swap({ t: 'actNew', mid: m.id, file: f }); }} />
+        <details class="act-how"><summary class="small">Dove trovo il file?</summary><p class="small muted">${ACT_HOWTO}</p></details>
+      </div>
+    <//>`;
+  }
+  if (!res) return html`<${Page} title="La tua attività" sub=${sub} onBack=${back}><div class="card empty"><div class="h3">Leggo il file…</div><div class="small muted">Chilometri, velocità e mappa si calcolano qui sul telefono.</div></div><//>`;
+  const r = res.r;
+  const fixed = r.from === 'match' && side ? Gps.endOf(m.geo, side) : null;
+  const own = fixed != null ? fixed : flip ? 1 - r.guess.own : r.guess.own;
+  const datas = (others || []).concat([r.data]);
+  const save = async () => {
+    if (busy) return;
+    setBusy(true);
+    /* i chilometri di tutta l'attività (tragitto compreso) servono solo qui: non si salvano */
+    const data = Object.assign({}, r.data);
+    delete data.kmAll;
+    const out = await C.act.rpc('act_set', { p_gid: C.gid, p_mid: m.id, p_data: data, p_hr: r.hr, p_pub: !!(pub && r.hr) });
+    if (!out.ok) { setBusy(false); return; }
+    const geo = geoAfterSave(m, r, own, side, datas, C.uid);
+    await C.act.updateMatch(m.id, { geo });
+    ACT_DRAFT = null;
+    C.loadActs();
+    await C.loadActMatch(m.id);
+    C.flash('Attività salvata');
+    C.swap({ t: 'act', mid: m.id, uid: C.uid });
+  };
+  const fromTxt = r.from === 'match' ? (m.geo.src === 'man' ? 'Campo sistemato a mano.' : 'Campo stimato dalle attività già caricate.') : r.from === 'prior' ? 'Campo preso da una partita precedente su questo campo.' : 'Campo stimato dalla tua corsa: si precisa man mano che gli altri caricano la loro attività.';
+  return html`<${Page} title="La tua attività" sub=${sub} onBack=${back}>
+    <${HeatPitch} list=${[{ uid: C.uid, t: 'new', data: r.data }]} geo=${r.geo} own=${own} label=${'La tua mappa termica: ' + kmTxt(r.data.km) + ' chilometri'} bottom=${side ? 'la tua porta' : null} idp="hn" />
+    ${fixed == null && html`<div class="act-flip">
+      <span class="small muted grow">${side ? 'In basso la porta che difendevi, così ha capito l\'app. È al contrario?' : 'Non si sa in che squadra eri: la porta in basso è a caso.'}</span>
+      ${side && html`<button class="btn sm" onClick=${() => setFlip(!flip)}><${Icon} n="rotate" s="16" /> Gira il campo</button>`}
+    </div>`}
+    <${ActTiles} d=${r.data} />
+    ${r.data.kmAll != null && r.data.kmAll - r.data.km > 0.15 && html`<div class="tiny faint">In tutta l'attività, tragitto compreso, l'orologio ha registrato ${kmTxt(r.data.kmAll)} km: qui contano solo i ${minOf(r.data.dur)} minuti in campo.</div>`}
+    ${r.hr ? html`<${HrBlock} hr=${r.hr} mine pub=${pub} onPub=${setPub} />` : html`<div class="note"><${Icon} n="heart" s="16" /><span>Nel file non c'è il battito.</span></div>`}
+    <div class="note"><${Icon} n="pitch" s="16" /><span class="grow">${fromTxt} ${C.canWrite && html`<button class="link" onClick=${() => C.go({ t: 'actField', mid: m.id })}>Sistema il campo</button>`}</span></div>
+    <button class="btn primary block" disabled=${busy} onClick=${save}>${busy ? 'Salvo…' : 'Salva l\'attività'}</button>
+    <div class="tiny faint">Si salvano i numeri e la mappa. La traccia GPS (dove sei passato prima e dopo) resta sul tuo telefono. Chilometri, velocità, scatti e mappa li vedono i compagni del gruppo; il battito solo se lo spunti.</div>
+  <//>`;
+}
+
+/* ---------- un'attività salvata ---------- */
+function ActivityScreen({ mid, uid }) {
+  const C = useContext(Ctx);
+  const m = C.matchesById[mid];
+  const full = useMatchActs(mid);
+  const [busy, setBusy] = useState(false);
+  const p = C.playersById[uid];
+  const mine = uid === C.uid;
+  const title = mine ? 'La tua attività' : 'Attività di ' + (p ? dispName(p) : 'Ex giocatore');
+  if (!m) return html`<${Page} title=${title} onBack=${C.back}><div class="card empty">Partita non trovata.</div><//>`;
+  const sub = dayLong(m) + ' · ' + (m.field || 'campo da definire');
+  if (!full) return html`<${Page} title=${title} sub=${sub} onBack=${C.back}><div class="card empty small muted">Carico l'attività…</div><//>`;
+  const list = full.list;
+  const a = list.find((x) => x.uid === uid);
+  if (!a) return html`<${Page} title=${title} sub=${sub} onBack=${C.back}><div class="card empty"><div class="h3">Attività non trovata</div><div>Potrebbe essere stata eliminata.</div></div><//>`;
+  const geo = geoFor(m, list);
+  const side = sideIn(m, uid);
+  const own0 = geo && side ? Gps.endOf(geo, side) : null;
+  const own = own0 == null ? 0 : own0;
+  const setPub = async (on) => {
+    setBusy(true);
+    const r = await C.act.rpc('act_vis', { p_gid: C.gid, p_mid: mid, p_pub: !!on });
+    if (r.ok) { await C.loadActMatch(mid); C.loadActs(); C.flash(on ? 'Ora il battito lo vedono anche i compagni' : 'Ora il battito lo vedi solo tu'); }
+    setBusy(false);
+  };
+  const del = () => C.openSheet({
+    k: 'confirm', title: 'Eliminare l\'attività?', danger: true, label: 'Elimina',
+    text: (mine ? 'Spariscono i tuoi numeri e la tua mappa di questa partita' : 'Spariscono i numeri e la mappa di ' + (p ? dispName(p) : 'questo giocatore')) + '. Il file sull\'orologio resta: puoi ricaricarlo quando vuoi.',
+    onYes: async () => {
+      const r = await C.act.rpc('act_del', mine ? { p_gid: C.gid, p_mid: mid } : { p_gid: C.gid, p_mid: mid, p_uid: uid });
+      if (r.ok) { C.loadActs(); await C.loadActMatch(mid); C.back(); C.flash('Attività eliminata'); }
+    },
+  });
+  const flip = () => C.openSheet({
+    k: 'confirm', title: 'Girare il campo?', label: 'Gira',
+    text: 'Le porte delle due squadre si scambiano, per tutti in questa partita: serve se le mappe mostrano chi difendeva vicino alla porta avversaria.',
+    onYes: () => flipGoals(C, m, geo),
+  });
+  return html`<${Page} title=${title} sub=${sub} onBack=${C.back}>
+    ${geo ? html`<${HeatPitch} list=${[a]} geo=${geo} own=${own} label=${'Mappa termica di ' + (p ? dispName(p) : 'questo giocatore') + ': ' + kmTxt(a.data.km) + ' chilometri'} bottom=${own0 == null ? null : mine ? 'la tua porta' : 'la sua porta'} />`
+      : html`<div class="card empty small muted">Manca il campo per disegnare la mappa.</div>`}
+    ${own0 == null && html`<div class="note"><${Icon} n="info" s="16" /><span>${side ? 'Non si sa ancora da che parte difendeva la sua squadra' : 'Non si sa in che squadra era'}: la porta in basso è a caso.</span></div>`}
+    <${ActTiles} d=${a.data} />
+    ${a.hr ? html`<${HrBlock} hr=${a.hr} mine=${mine} pub=${a.pub} onPub=${mine && C.canWrite ? setPub : null} busy=${busy} />`
+      : !mine && a.hasHr ? html`<div class="note"><${Icon} n="lock" s="16" /><span>Il battito lo vede solo ${p ? dispName(p) : 'chi l\'ha caricato'}.</span></div>` : null}
+    <div class="tiny faint">${geoLine(m)}. GPS dell'orologio: la mappa è precisa a qualche metro, le zone del campo si leggono bene.</div>
+    ${C.canWrite && html`<div class="act-tools">
+      ${geo && side && html`<button class="btn sm" onClick=${flip}><${Icon} n="rotate" s="16" /> Porte al contrario? Gira il campo</button>`}
+      <button class="btn sm" onClick=${() => C.go({ t: 'actField', mid })}><${Icon} n="pitch" s="16" /> Sistema il campo</button>
+      ${list.length > 1 && html`<button class="btn sm" onClick=${() => C.go({ t: 'actTeam', mid })}><${Icon} n="users" s="16" /> Mappa delle squadre</button>`}
+      ${mine && html`<${ActUpload} m=${m} cls="sm" label="Carica un altro file" onFile=${(f) => { ACT_DRAFT = null; C.swap({ t: 'actNew', mid, file: f }); }} />`}
+      ${(mine || C.isAdmin) && html`<button class="btn sm danger" onClick=${del}><${Icon} n="trash" s="16" /> Elimina</button>`}
+    </div>`}
+  <//>`;
+}
+
+/* ---------- le due squadre: dove hanno giocato, tutti insieme ---------- */
+function ActTeamScreen({ mid }) {
+  const C = useContext(Ctx);
+  const m = C.matchesById[mid];
+  const full = useMatchActs(mid);
+  const [side, setSide] = useState('a');
+  if (!m) return html`<${Page} title="Mappa delle squadre" onBack=${C.back}><div class="card empty">Partita non trovata.</div><//>`;
+  const sub = dayLong(m) + ' · ' + (m.field || 'campo da definire');
+  if (!full) return html`<${Page} title="Mappa delle squadre" sub=${sub} onBack=${C.back}><div class="card empty small muted">Carico le attività…</div><//>`;
+  const list = full.list;
+  const geo = geoFor(m, list);
+  const team = list.filter((x) => sideIn(m, x.uid) === side);
+  const own0 = geo ? Gps.endOf(geo, side) : null;
+  const own = own0 == null ? (side === 'a' ? 0 : 1) : own0;
+  const km = team.reduce((s, x) => s + numOr(x.data && x.data.km, 0), 0);
+  const opts = ['a', 'b'].map((s) => ({ v: s, l: teamName(m, s) + ' · ' + list.filter((x) => sideIn(m, x.uid) === s).length }));
+  return html`<${Page} title="Mappa delle squadre" sub=${sub} onBack=${C.back}>
+    <${Seg} value=${side} onChange=${setSide} options=${opts} />
+    ${geo && team.length ? html`<${HeatPitch} key=${side} list=${team} geo=${geo} own=${own} idp=${'ht' + side} gamma=${0.6} label=${'Mappa termica dei ' + teamName(m, side)} bottom=${own0 == null ? null : 'la loro porta'} />`
+      : html`<div class="card empty small muted">Nessuno ${teamOf(m, side)} ha caricato l'attività.</div>`}
+    ${own0 == null && geo && team.length > 0 && html`<div class="note"><${Icon} n="info" s="16" /><span>Non si sa ancora da che parte difendevano: la porta in basso è a caso.</span></div>`}
+    ${team.length > 0 && html`<div class="small muted">${plural(team.length, 'giocatore', 'giocatori')} con l'orologio: ${kmTxt(km)} km in tutto, ${kmTxt(km / team.length)} a testa.</div>`}
+    ${team.length > 0 && html`<div class="card pad0 divided">${team.sort((x, y) => numOr(y.data.km, 0) - numOr(x.data.km, 0)).map((a) => html`<${ActRow} key=${a.uid} a=${a} m=${m} />`)}</div>`}
+  <//>`;
+}
+
+/* ---------- sistemare il campo: centro, direzione e misure, sopra i punti di chi ha giocato ----------
+   Le macchie sono le caselle delle mappe termiche (di tutte le attività della partita, più quella non ancora salvata):
+   il campo giusto le contiene. Si sposta trascinandolo o con le frecce; vale per tutti nella partita. */
+function ActFieldScreen({ mid }) {
+  const C = useContext(Ctx);
+  const m = C.matchesById[mid];
+  const full = useMatchActs(mid);
+  const draft = ACT_DRAFT && ACT_DRAFT.mid === mid && ACT_DRAFT.data ? ACT_DRAFT.data : null;
+  const datas = useMemo(() => {
+    const ds = full ? full.list.filter((x) => x.uid !== C.uid || !draft).map((x) => x.data).filter((d) => d && d.g) : [];
+    return draft ? ds.concat([draft]) : ds;
+  }, [full, draft]);
+  const fmt = Number(m && m.format) || 7;
+  const auto = useMemo(() => (datas.length ? Gps.fieldFrom(datas, fmt) : null), [datas]);
+  const base = m && geoOk(m.geo) ? m.geo : auto;
+  const [g, setG] = useState(null);
+  useEffect(() => { if (!g && base) setG({ c: base.c.slice(), a: base.a, L: base.L, W: base.W }); }, [!!base]);
+  const F = useMemo(() => (base ? Gps.frameAt(base.c[0], base.c[1]) : null), [!!base]);
+  const pts = useMemo(() => (F ? [].concat(...datas.map((d) => Gps.actPoints(d, F))) : []), [F, datas]);
+  const drag = useRef(null);
+  const svgRef = useRef(null);
+  if (!m) return html`<${Page} title="Il campo" onBack=${C.back}><div class="card empty">Partita non trovata.</div><//>`;
+  if (!full) return html`<${Page} title="Il campo" onBack=${C.back}><div class="card empty small muted">Carico le attività…</div><//>`;
+  if (!base || !g || !F) return html`<${Page} title="Il campo" onBack=${C.back}><div class="card empty small muted">Serve almeno un'attività caricata per vedere dove avete giocato.</div><//>`;
+  const [cx, cy] = F.xy(g.c[0], g.c[1]);
+  const a = g.a * Math.PI / 180, dx = Math.sin(a), dy = Math.cos(a);
+  const at = (u, s) => [cx + u * dx - s * dy, cy + u * dy + s * dx];
+  const P = (q) => q[0].toFixed(2) + ' ' + (-q[1]).toFixed(2);
+  const hL = g.L / 2, hW = g.W / 2;
+  const rect = 'M' + [at(-hL, -hW), at(hL, -hW), at(hL, hW), at(-hL, hW)].map(P).join('L') + 'Z';
+  const half = 'M' + P(at(0, -hW)) + 'L' + P(at(0, hW));
+  const goalW = Math.min(5, g.W / 5);
+  const goal = (e) => 'M' + P(at(e * hL, -goalW / 2)) + 'L' + P(at(e * hL, goalW / 2));
+  /* la porta della squadra A, se si sa */
+  const geoNow = { c: g.c, a: g.a, L: g.L, W: g.W, ag: m.geo && Array.isArray(m.geo.ag) ? m.geo.ag : null };
+  const aEnd = geoNow.ag ? Gps.endOf(geoNow, 'a') : null;
+  const R = Math.max(g.L, g.W) * 0.62 + 10;
+  const vb = (cx - R).toFixed(1) + ' ' + (-cy - R).toFixed(1) + ' ' + (2 * R).toFixed(1) + ' ' + (2 * R).toFixed(1);
+  const mx = pts.reduce((s, q) => Math.max(s, q.w), 0) || 1;
+  const move = (ex, ny) => { const ll = F.ll(cx + ex, cy + ny); setG(Object.assign({}, g, { c: [Math.round(ll[0] * 1e6) / 1e6, Math.round(ll[1] * 1e6) / 1e6] })); };
+  const rot = (d) => setG(Object.assign({}, g, { a: Math.round((((g.a + d) % 180) + 180) % 180 * 10) / 10 }));
+  const size = (k, d) => setG(Object.assign({}, g, { [k]: Math.max(15, Math.min(110, Math.round((g[k] + d) * 10) / 10)) }));
+  const scale = () => { const el = svgRef.current; return el ? (2 * R) / Math.max(1, el.getBoundingClientRect().width) : 0.1; };
+  const down = (e) => { if (e.button > 0) return; drag.current = { x: e.clientX, y: e.clientY, k: scale(), cx, cy, id: e.pointerId }; try { e.currentTarget.setPointerCapture(e.pointerId); } catch (x) { /* niente */ } };
+  const moveP = (e) => {
+    const d = drag.current;
+    if (!d || d.id !== e.pointerId) return;
+    const ll = F.ll(d.cx + (e.clientX - d.x) * d.k, d.cy - (e.clientY - d.y) * d.k);
+    setG((q) => Object.assign({}, q, { c: [Math.round(ll[0] * 1e6) / 1e6, Math.round(ll[1] * 1e6) / 1e6] }));
+  };
+  const up = () => { drag.current = null; };
+  const save = async (src) => {
+    const q = src === 'auto' && auto ? auto : g;
+    const ag = m.geo && Array.isArray(m.geo.ag) ? m.geo.ag : null;
+    const ok = await C.act.updateMatch(m.id, { geo: { c: q.c, a: q.a, L: q.L, W: q.W, src: src === 'auto' ? 'auto' : 'man', n: datas.length, ag, by: C.uid, t: Date.now() } });
+    if (ok) { C.flash(src === 'auto' ? 'Campo di nuovo stimato dalle attività' : 'Campo salvato: vale per tutti in questa partita'); C.back(); }
+  };
+  const btn = (label, icon, fn, txt) => html`<button type="button" class="btn sm" aria-label=${label} title=${label} onClick=${fn}>${icon ? html`<${Icon} n=${icon} s="16" />` : null}${txt || ''}</button>`;
+  return html`<${Page} title="Il campo" sub=${dayLong(m) + ' · ' + (m.field || 'campo da definire')} onBack=${C.back}>
+    <div class="small muted">Le macchie sono i punti dove avete giocato (${plural(datas.length, 'attività', 'attività')}): il campo deve contenerle. Trascinalo con il dito, giralo e cambiane le misure. Vale per tutti in questa partita e per le prossime su questo campo.</div>
+    <div class="fe-wrap">
+      <svg ref=${svgRef} class="fe-svg" viewBox=${vb} role="img" aria-label=${'Il campo: ' + Math.round(g.L) + ' per ' + Math.round(g.W) + ' metri, girato di ' + Math.round(g.a) + ' gradi'}
+        onPointerDown=${down} onPointerMove=${moveP} onPointerUp=${up} onPointerCancel=${up}>
+        <rect x=${cx - R} y=${-cy - R} width=${2 * R} height=${2 * R} class="fe-bg" />
+        <g class="fe-pts">${pts.map((q, i) => html`<rect key=${i} x=${(q.x - 1).toFixed(1)} y=${(-q.y - 1).toFixed(1)} width="2" height="2" style=${'opacity:' + Math.min(0.9, 0.15 + 0.85 * Math.sqrt(q.w / mx)).toFixed(2)} />`)}</g>
+        <path d=${rect} class="fe-rect" />
+        <path d=${half} class="fe-line" />
+        <circle cx=${cx} cy=${-cy} r=${Math.min(6, g.W / 6)} class="fe-line" />
+        ${[-1, 1].map((e) => html`<path key=${e} d=${goal(e)} class=${'fe-goal' + (aEnd != null && (e === -1 ? 0 : 1) === aEnd ? ' a' : '')} />`)}
+        <text x=${cx} y=${-cy - R + 5} class="fe-n">N</text>
+      </svg>
+    </div>
+    ${aEnd != null && html`<div class="tiny faint">La porta segnata è quella ${teamOf(m, 'a')}.</div>`}
+    <div class="fe-pad">
+      <div class="fe-row"><span class="small muted">Sposta</span>${btn('Sposta a sinistra', 'back', () => move(-1, 0))}${btn('Sposta in su', 'chevup', () => move(0, 1))}${btn('Sposta in giù', 'chevdown', () => move(0, -1))}${btn('Sposta a destra', 'chev', () => move(1, 0))}</div>
+      <div class="fe-row"><span class="small muted">Gira <b class="num">${Math.round(g.a)}°</b></span>${btn('Gira di 5 gradi a sinistra', null, () => rot(-5), '−5°')}${btn('Gira di 1 grado a sinistra', null, () => rot(-1), '−1°')}${btn('Gira di 1 grado a destra', null, () => rot(1), '+1°')}${btn('Gira di 5 gradi a destra', null, () => rot(5), '+5°')}</div>
+      <div class="fe-row"><span class="small muted">Lungo <b class="num">${Math.round(g.L)} m</b></span>${btn('Più corto', 'minus', () => size('L', -1))}${btn('Più lungo', 'plus', () => size('L', 1))}</div>
+      <div class="fe-row"><span class="small muted">Largo <b class="num">${Math.round(g.W)} m</b></span>${btn('Più stretto', 'minus', () => size('W', -1))}${btn('Più largo', 'plus', () => size('W', 1))}</div>
+    </div>
+    <button class="btn primary block" onClick=${() => save('man')}>Salva il campo</button>
+    ${auto && m.geo && m.geo.src === 'man' && html`<button class="btn ghost block" onClick=${() => save('auto')}>Torna al campo stimato dalle attività</button>`}
+  <//>`;
+}
+
+/* ---------- nel profilo: la corsa nelle partite del gruppo ---------- */
+function ActProfile({ pid }) {
+  const C = useContext(Ctx);
+  if (!C.acts || !C.acts.ok) return null;
+  const mine = C.acts.list.filter((x) => x.uid === pid && C.matchesById[x.mid]).sort((x, y) => mStart(C.matchesById[y.mid]) - mStart(C.matchesById[x.mid]));
+  if (!mine.length) return null;
+  const km = mine.reduce((s, x) => s + numOr(x.data && x.data.km, 0), 0);
+  const vmax = mine.reduce((s, x) => Math.max(s, numOr(x.data && x.data.vmax, 0)), 0);
+  return html`<section class="sec">
+    <div class="sec-h"><h2 class="h3">Corsa</h2><span class="tiny faint">dall'orologio</span></div>
+    <div class="stats">
+      <div class="stat"><b class="num">${kmTxt(km)}</b><span>km in ${plural(mine.length, 'partita', 'partite')}</span></div>
+      <div class="stat"><b class="num">${kmTxt(km / mine.length)}</b><span>km a partita</span></div>
+      <div class="stat"><b class="num">${f1(vmax)}</b><span>km/h, la più veloce</span></div>
+    </div>
+    <div class="card pad0 divided">${mine.slice(0, 3).map((x) => { const m = C.matchesById[x.mid]; return html`<button key=${x.mid} class="row tap" style="padding:10px 14px" onClick=${() => C.go({ t: 'act', mid: x.mid, uid: pid })}>
+      <${Icon} n="watch" />
+      <span class="row-main"><span class="row-t">${dayShort(m)}</span><span class="row-s">${kmTxt(x.data.km)} km · ${f1(numOr(x.data.vmax, 0))} km/h · ${plural(numOr(x.data.spr, 0), 'scatto', 'scatti')}</span></span>
+      <${Icon} n="chev" />
+    </button>`; })}</div>
+  </section>`;
+}
+
+/* ---------- classifiche: chilometri (in tutto) e velocità (la più alta) ---------- */
+function ActBoard({ k }) {
+  const C = useContext(Ctx);
+  if (!C.acts || !C.acts.ok) return html`<div class="card empty small">La classifica arriva con l'aggiornamento del database.</div>`;
+  const by = {};
+  C.acts.list.forEach((x) => {
+    if (!C.matchesById[x.mid] || !x.data) return;
+    const o = (by[x.uid] = by[x.uid] || { km: 0, vel: 0, n: 0 });
+    o.km += numOr(x.data.km, 0); o.vel = Math.max(o.vel, numOr(x.data.vmax, 0)); o.n++;
+  });
+  const rows = C.players.filter((p) => by[p.id]).map((p) => ({ p, v: by[p.id][k], s: by[p.id] }))
+    .sort((x, y) => y.v - x.v || dispName(x.p).localeCompare(dispName(y.p), 'it'));
+  if (!rows.length) return html`<div class="card empty small">Ancora nessuna attività dall'orologio: si caricano dai Dettagli delle partite giocate.</div>`;
+  const val = (v) => (k === 'km' ? kmTxt(v) : f1(v));
+  const unit = k === 'km' ? 'km' : 'km/h';
+  const sub = (x) => (k === 'km' ? 'in ' + plural(x.s.n, 'partita', 'partite') + ' · ' + kmTxt(x.s.km / x.s.n) + ' a partita' : 'la più veloce in ' + plural(x.s.n, 'partita', 'partite'));
+  const posOf = [];
+  let pos = 0, prev = null;
+  rows.forEach((x, i) => { const v = Math.round(x.v * 100); if (v !== prev) { pos = i + 1; prev = v; } posOf.push(pos); });
+  const podium = rows.slice(0, 3).map((x, i) => ({ x, pos: posOf[i], slot: i }));
+  const podOrder = podium.length === 3 ? [podium[1], podium[0], podium[2]] : podium.length === 2 ? [podium[1], podium[0]] : podium;
+  const MEDAL = { 1: 'gold', 2: 'silver', 3: 'bronze' };
+  return html`<div class="stack">
+    <div class="card pad0">
+      <div class=${'podium n' + podOrder.length}>${podOrder.map(({ x, pos: ps, slot }) => html`<button key=${x.p.id} type="button" class=${'pod s' + slot + ' ' + (MEDAL[ps] || 'bronze')} onClick=${() => C.go({ t: 'player', id: x.p.id })} aria-label=${ps + '° ' + dispName(x.p) + ', ' + val(x.v) + ' ' + unit}>
+        ${slot === 0 && html`<span class="pod-crown" aria-hidden="true">👑</span>`}
+        <span class="pod-av"><${Avatar} p=${x.p} size=${slot === 0 ? 66 : 54} /></span>
+        <span class="pod-n"><span class="ell">${dispName(x.p)}</span>${x.p.id === C.uid && html`<span class="chip ok">Tu</span>`}</span>
+        <span class="pod-v num">${val(x.v)}<small>${unit}</small></span>
+        <span class="pod-b num">${ps}</span>
+      </button>`)}</div>
+      ${rows.slice(3).map((x, j) => {
+        const i = j + 3, ps = posOf[i];
+        return html`<button key=${x.p.id} class="lead" onClick=${() => C.go({ t: 'player', id: x.p.id })}>
+          <span class=${'lead-pos' + (ps <= 3 ? ' p' + ps : '')}>${ps}</span>
+          <${Avatar} p=${x.p} size=${36} />
+          <span class="row-main"><span class="row-t"><span class="ell">${dispName(x.p)}</span>${x.p.id === C.uid && html`<span class="chip ok">Tu</span>`}</span><span class="row-s">${sub(x)}</span></span>
+          <span class="lead-v num">${val(x.v)}</span>
+        </button>`;
+      })}
+    </div>
+    <div class="tiny faint">Dalle attività caricate dall'orologio nelle partite del gruppo. ${k === 'vel' ? 'Velocità massima: media di 3 secondi, per non contare i salti del GPS.' : 'Contano solo i minuti in campo.'}</div>
+  </div>`;
+}
+
+/* ============================================================
    APP: fogli
    ============================================================ */
 function MatchFormSheet({ editId, onClose }) {
@@ -12281,6 +13711,7 @@ function HelpSheet({ onClose }) {
       <div><h3 class="h3">Notifiche delle partite</h3><p class="muted">Con le notifiche attive ti avvisiamo quando c'è una nuova partita o un sondaggio, quando il sondaggio sceglie il giorno, quando un amico ti invita, quando si libera un posto e tocca a te, quando chi organizza ti manda in panchina, se la partita cambia o viene annullata, quando si vota l'MVP e il giorno prima della partita. Si spengono in Impostazioni → Notifiche, lasciando quelle dei messaggi.</p></div>
       <div><h3 class="h3">Link e QR d'invito</h3><p class="muted">Dal gruppo (Invita) e dalla partita (Link e QR) mandi il link su WhatsApp o fai inquadrare il QR. Con il link di un amministratore del gruppo si entra subito; con quello degli altri si chiede di entrare. Chi non è ancora iscritto si iscrive e poi arriva lì. L'amministratore può rifare il link: quello vecchio fa solo chiedere di entrare.</p></div>
       <div><h3 class="h3">Pronostici</h3><p class="muted">Quando le squadre sono fatte, nei Dettagli della partita scrivi il risultato che prevedi, fino al fischio d'inizio. Quelli degli altri si vedono a partita iniziata. Risultato esatto 3 punti, esito giusto (vittoria o pareggio) 1 punto. La classifica è nello Storico, in Classifiche → Pronostici, con gli esiti indovinati dall'app: riesci a batterla? Le stats non cambiano.</p></div>
+      <div><h3 class="h3">Corsa e mappa termica</h3><p class="muted">Se giochi con un orologio GPS (Garmin, Coros, Polar, Suunto…), avvia l'attività all'aperto con il GPS acceso e, dopo la partita, caricala dai Dettagli: va bene lo .zip che dà Garmin Connect con «Esporta originale» (sul sito, anche dal telefono), o un file .FIT, .GPX o .TCX. Il telefono legge il file e tiene solo i minuti passati in campo, senza il tragitto: chilometri, velocità massima (media di 3 secondi, per non contare i salti del GPS), scatti sopra i 18 km/h, corsa veloce sopra i 14 km/h, battito e la mappa termica. Si salvano solo i numeri e la mappa (caselle di 2 metri), mai la traccia GPS. Numeri e mappa li vedono i compagni del gruppo; il battito solo tu, finché non spunti «Fai vedere il battito ai compagni». Il campo, cioè dove sta, com'è girato e quanto è grande, si ricava dalle attività caricate: più sono, più è preciso. Se non torna, chiunque lo sistema a mano da «Sistema il campo»; vale per tutta la partita e per le prossime su quel campo. In basso c'è sempre la porta che difendevi: se è al contrario, «Gira il campo». Il GPS dell'orologio sbaglia di qualche metro: la mappa dice bene in che zona hai giocato, non il punto esatto. Le classifiche dei chilometri e della velocità sono nello Storico.</p></div>
       <div><h3 class="h3">Colori e home</h3><p class="muted">In Impostazioni scegli il colore dell'app, l'ordine delle sezioni della home, quelle da nascondere e con che scheda si apre l'app. Valgono per quel telefono.</p></div>
       <div><h3 class="h3">Addobbi delle feste</h3><p class="muted">Nei giorni di festa l'app si addobba: Halloween, la neve dall'8 dicembre al 6 gennaio, Natale, Capodanno, Befana, Carnevale, San Valentino, Pasqua e Pasquetta, Ferragosto. Il disegno accanto al titolo, se lo tocchi, rifà l'effetto. Si spengono in Impostazioni.</p></div>
       <div><h3 class="h3">Messaggi</h3><p class="muted">Nella scheda Messaggi ci sono la chat di ogni tuo gruppo e le chat private con i compagni di gruppo e gli amici: le private le leggete solo voi due. Puoi mandare foto, GIF e sticker, emoji e vocali (tieni premuto il microfono; scorri a sinistra per annullare, in su per continuare senza tenere). Tieni premuto un messaggio per reagire, rispondere, copiarlo, inoltrarlo in un'altra chat, modificarlo nei primi 15 minuti o eliminarlo; trascinalo verso destra per rispondere al volo. Con @ chiami qualcuno del gruppo. Una spunta: inviato; due grigie: arrivato; due blu: letto da tutti (tenendo premuto un tuo messaggio, Info dice chi l'ha letto). Le notifiche si attivano da Impostazioni; una chat si silenzia toccando il suo nome in alto.</p></div>
@@ -12654,10 +14085,34 @@ function App() {
   /* ogni 5 minuti e quando si torna sull'app: all'inizio di una partita compaiono quelli degli altri */
   useEffect(() => { if (tick > 0 && tick % 5 === 0 && be && validGid && loaded) loadPreds(); }, [tick]);
   useEffect(() => {
-    const vis = () => { if (document.visibilityState === 'visible' && be && validGid) { loadPreds(); loadCmp(); } };
+    const vis = () => { if (document.visibilityState === 'visible' && be && validGid) { loadPreds(); loadCmp(); loadActs(); } };
     document.addEventListener('visibilitychange', vis);
     return () => document.removeEventListener('visibilitychange', vis);
   }, [be, validGid]);
+  /* attività dall'orologio: i numeri di tutte (per profili e classifiche) e, quando si apre una partita, anche le mappe */
+  const [acts, setActs] = useState(null);
+  const [actFull, setActFull] = useState({});
+  const actSeq = useRef(0);
+  const loadActs = async () => {
+    if (!be || !be.db || typeof be.db.rpc !== 'function' || !validGid) return;
+    const db0 = be.db, my = ++actSeq.current, g0 = validGid;
+    try {
+      const r = await db0.rpc('act_list', { p_gid: g0 });
+      if (my === actSeq.current) setActs({ ok: true, gid: g0, list: Array.isArray(r) ? r : [] });
+    } catch (e) { if (my === actSeq.current) setActs({ ok: false, gid: g0, list: [] }); }
+  };
+  const loadActMatch = async (mid) => {
+    if (!be || !be.db || typeof be.db.rpc !== 'function' || !validGid || !mid) return;
+    const db0 = be.db, g0 = validGid;
+    try {
+      const r = await db0.rpc('act_list', { p_gid: g0, p_mid: mid });
+      setActFull((x) => Object.assign({}, x, { [mid]: { gid: g0, list: Array.isArray(r) ? r : [], t: Date.now() } }));
+    } catch (e) { setActFull((x) => Object.assign({}, x, { [mid]: { gid: g0, list: [], err: true, t: Date.now() } })); }
+  };
+  useEffect(() => { setActs(null); setActFull({}); if (be && validGid && loaded) loadActs(); }, [be, validGid, loaded]);
+  /* ogni 5 minuti: le attività caricate intanto dagli altri */
+  useEffect(() => { if (tick > 0 && tick % 5 === 0 && be && validGid && loaded) loadActs(); }, [tick]);
+  const actsNow = acts && acts.gid === validGid ? acts : null;
   const markChatRead = (id) => setInbox((l) => (Array.isArray(l) && l.some((x) => x.chat === id && x.unread) ? l.map((x) => (x.chat === id ? Object.assign({}, x, { unread: 0 }) : x)) : l));
   const chatRows = useMemo(() => {
     const ib = new Map((Array.isArray(inbox) ? inbox : []).map((x) => [x.chat, x]));
@@ -12702,6 +14157,8 @@ function App() {
 
   /* tornando indietro si riparte dal punto in cui si era nella pagina di prima */
   const go = (s) => { scrollMem.current[stack.length] = window.scrollY; setStack((st) => [...st, s]); window.scrollTo(0, 0); };
+  /* al posto della pagina di adesso (per esempio dopo aver salvato un'attività) */
+  const swap = (s) => { setStack((st) => [...st.slice(0, -1), s]); window.scrollTo(0, 0); };
   const back = () => { restoreY.current = scrollMem.current[Math.max(0, stack.length - 1)] || 0; setStack((st) => st.slice(0, -1)); };
   const goTab = (t) => { setTab(t); setStack([]); window.scrollTo(0, 0); };
   const switchGroup = (id, home) => { setGid(id); if (home !== false) { setTab('matches'); setStack([]); window.scrollTo(0, 0); } };
@@ -12716,8 +14173,8 @@ function App() {
     gid: validGid, group, groups: gdata.groups || [], groupsById, members, memberById, myGroups, switchGroup,
     be, inbox, chatRows, chatReady, refreshInbox, markChatRead, chatReadOf, lastTick, canDm, dmPeople, openChat,
     help, markHelpSeen, badges, theme, setTheme, feste, setFeste, festa, campo, setCampo, maglie, accent, setAccent, home, setHome, start, setStart, preds, loadPreds,
-    cmp: cmpNow, loadCmp, addCmp,
-    go, back, goTab, openSheet: setSheet, closeSheet: () => setSheet(null), flash, startDemo, exitDemo,
+    cmp: cmpNow, loadCmp, addCmp, acts: actsNow, loadActs, actFull, loadActMatch,
+    go, back, swap, goTab, openSheet: setSheet, closeSheet: () => setSheet(null), flash, startDemo, exitDemo,
   };
 
   /* maglie: un avviso quando ne prendi una o te la tolgono (nello stesso mese, su questo telefono) */
@@ -12872,6 +14329,10 @@ function App() {
   else if (!noGroup && top && top.t === 'result') view = html`<${ResultScreen} key=${'r' + top.id} id=${top.id} />`;
   else if (!noGroup && top && top.t === 'rateMatch') view = html`<${MatchRateScreen} key=${'rm' + top.id} id=${top.id} />`;
   else if (!noGroup && top && top.t === 'rate') view = html`<${RateScreen} key=${'rt' + top.id} id=${top.id} />`;
+  else if (!noGroup && top && top.t === 'act') view = html`<${ActivityScreen} key=${'ac' + top.mid + '~' + top.uid} mid=${top.mid} uid=${top.uid} />`;
+  else if (!noGroup && top && top.t === 'actNew') view = html`<${ActNewScreen} key=${'an' + top.mid + (top.file ? top.file.name + top.file.size + top.file.lastModified : '')} mid=${top.mid} file=${top.file} />`;
+  else if (!noGroup && top && top.t === 'actTeam') view = html`<${ActTeamScreen} key=${'at' + top.mid} mid=${top.mid} />`;
+  else if (!noGroup && top && top.t === 'actField') view = html`<${ActFieldScreen} key=${'af' + top.mid} mid=${top.mid} />`;
   else if (tab === 'players') view = html`<${PlayersScreen} key=${'pl' + (validGid || '')} />`;
   else if (tab === 'me') view = html`<${MeScreen} key=${'me' + (validGid || '')} />`;
   else if (tab === 'chat') view = html`<${ChatListScreen} key="chats" />`;
@@ -12935,6 +14396,8 @@ const READ_ONLY_FN = new Set(['is_app_admin', 'global_votes', 'player_career', '
   'pred_list', 'pred_set', 'push_prefs_get', 'push_prefs_set', 'invite_code',
   /* confronti: stanno in una tabella loro */
   'cmp_state', 'cmp_vote', 'rater_stats',
+  /* attività dall'orologio: stanno in una tabella loro (la forma del campo si scrive nella partita, a parte) */
+  'act_list', 'act_set', 'act_vis', 'act_del',
   /* chat: i cambiamenti arrivano col tempo reale, non serve ricaricare tutto */
   'chat_inbox', 'chat_react', 'chat_edit', 'chat_delete', 'chat_seen', 'chat_mute', 'push_register', 'push_unregister', 'push_devices']);
 
