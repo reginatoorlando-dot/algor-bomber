@@ -3194,6 +3194,13 @@ const Demo = (() => {
           db._acts.push({ gid: a.p_gid, mid: a.p_mid, uid: db.me, data: clone(data), hr: a.p_hr ? clone(a.p_hr) : null, pub: !!(a.p_pub && a.p_hr), t: Date.now() });
           return null;
         }
+        case 'act_career': {
+          /* come la funzione del database: di quella persona, in tutti i suoi gruppi, solo giorno, ora, chilometri e velocità */
+          seedActs(GID);
+          const rows = (db._acts || []).filter((x) => x.uid === String(a.p_uid || '')).map((x) => ({ x, d: docs.get('g/' + x.gid + '/matches/' + x.mid) }))
+            .filter((r) => r.d && r.d.status === 'played').map((r) => ({ d: r.d.date, t: r.d.time || '21:00', km: r.x.data.km, v: r.x.data.vmax }));
+          return clone(rows.sort((p, q) => (p.d + p.t < q.d + q.t ? -1 : 1)));
+        }
         case 'act_vis': {
           const x = (db._acts || []).find((y) => y.gid === a.p_gid && y.mid === a.p_mid && y.uid === db.me);
           if (!x) fail('L\'attività non c\'è più.');
@@ -3901,8 +3908,12 @@ const Ctx = createContext(null);
    A ogni modifica dell'app: alza APP_VER (anno.mese.giorno, poi .2, .3… se escono più versioni nello stesso giorno)
    e scrivi in cima a NOVITA cosa cambia per chi gioca. Il service worker legge APP_VER per l'avviso «Aggiorna»;
    le prove automatiche controllano che la prima voce di NOVITA abbia la stessa versione. */
-const APP_VER = '2026.11.30';
+const APP_VER = '2026.11.30.2';
 const NOVITA = [
+  { v: '2026.11.30.2', d: '30 novembre 2026', items: [
+    'Traguardi della Corsa, con le attività dell\'orologio: la prima caricata, 4, 6 e 8 km in una partita, 22, 26 e 30 km/h di velocità massima, 25, 100 e 250 km in tutto.',
+    'Se ne raggiungi uno caricando l\'attività, lo trovi subito sotto i tuoi numeri della partita. Gli altri traguardi non cambiano.',
+  ] },
   { v: '2026.11.30', d: '30 novembre 2026', items: [
     'Corsa e mappa termica: se giochi con un orologio GPS (Garmin e altri), dopo la partita carica l\'attività dai Dettagli. L\'app calcola chilometri, velocità massima, scatti, minuti in campo e la tua mappa termica.',
     'Il battito lo vedi solo tu, finché non spunti «Fai vedere il battito ai compagni». La traccia GPS resta sul telefono: si salvano solo i numeri e la mappa.',
@@ -6669,6 +6680,8 @@ function WxCredit() {
    - Vista "Generali" (e sempre per chi non è nel tuo gruppo): da tutte le sue partite, in tutti i suoi
      gruppi. Li prepara il database (funzione player_career) con i soli dati di quella persona,
      senza dire chi sono i compagni né quali sono i gruppi.
+   - Corsa: dalle attività dell'orologio nelle partite chiuse. Nel gruppo dalla lista delle attività
+     (act_list), in "Generali" dalla funzione act_career: solo giorno, ora, chilometri e velocità massima.
    ============================================================ */
 
 /* le partite giocate da un giocatore nel gruppo aperto, dalla più vecchia: risultato, gol, assist, porta, MVP */
@@ -6773,8 +6786,21 @@ const streak = (tl, pred, n) => {
 
 const BADGE_GROUPS = [
   { k: 'gol', l: 'Gol' }, { k: 'ass', l: 'Assist' }, { k: 'mvp', l: 'MVP' }, { k: 'pres', l: 'Presenze' },
-  { k: 'win', l: 'Vittorie' }, { k: 'gk', l: 'In porta' }, { k: 'team', l: 'Squadra e amici' }, { k: 'val', l: 'Valutazioni e confronti' },
+  { k: 'win', l: 'Vittorie' }, { k: 'gk', l: 'In porta' }, { k: 'corsa', l: 'Corsa' }, { k: 'team', l: 'Squadra e amici' }, { k: 'val', l: 'Valutazioni e confronti' },
 ];
+/* traguardi della corsa, dalle attività dell'orologio (ex.act: [{ date, km, vmax, mid }] dalla più vecchia).
+   Il giorno è quello della partita; mid dice quale partita l'ha fatto raggiungere (per festeggiarlo appena caricata) */
+const actOne = (al) => (al.length ? { done: true, at: al[0].date, mid: al[0].mid, cur: 1, max: 1 } : { done: false, at: null, cur: 0, max: 1 });
+const actBest = (al, val, n) => {
+  let best = 0;
+  for (const x of al) { const v = val(x); if (v >= n) return { done: true, at: x.date, mid: x.mid, cur: n, max: n }; best = Math.max(best, v); }
+  return { done: false, at: null, cur: Math.floor(best * 10) / 10, max: n };
+};
+const actSum = (al, n) => {
+  let s = 0;
+  for (const x of al) { s += x.km; if (s >= n) return { done: true, at: x.date, mid: x.mid, cur: n, max: n }; }
+  return { done: false, at: null, cur: Math.floor(s * 10) / 10, max: n };
+};
 /* traguardi a soglie di chi valuta: x = { n, ms: [quando ha raggiunto la 1ª, la 2ª, la 3ª soglia] } */
 const stepBadge = (x, k, i) => {
   const n = (x && Number(x.n)) || 0, t = x && Array.isArray(x.ms) ? Number(x.ms[i]) : NaN;
@@ -6804,6 +6830,17 @@ const BADGES = [
   { k: 'imbattibile', g: 'win', e: '🛡️', n: 'Imbattibile', d: '10 partite di fila senza perdere.', t: 'gold', f: (tl) => streak(tl, (x) => x.out !== 'l', 10) },
   { k: 'saracinesca', g: 'gk', e: '🧱', n: 'Saracinesca', d: 'In porta, al massimo 2 gol subiti in una partita.', t: 'silver', f: (tl) => firstWhere(tl, (x) => x.gk && x.conceded != null && x.conceded <= 2) },
   { k: 'inviolata', g: 'gk', e: '🔒', n: 'Porta inviolata', d: 'In porta, nessun gol subito.', t: 'gold', f: (tl) => firstWhere(tl, (x) => x.gk && x.conceded === 0) },
+  /* corsa: con le attività dell'orologio (act: si mostrano quando si sanno) */
+  { k: 'orologio', g: 'corsa', e: '⌚', n: 'Primi passi', d: 'Carica la tua prima attività dall\'orologio.', t: 'bronze', act: true, f: (tl, ex) => actOne(ex.act) },
+  { k: 'km4', g: 'corsa', e: '🛵', n: 'Motorino', d: '4 km in una partita.', t: 'bronze', act: true, u: 'km', f: (tl, ex) => actBest(ex.act, (x) => x.km, 4) },
+  { k: 'km6', g: 'corsa', e: '🫁', n: 'Polmoni d\'acciaio', d: '6 km in una partita.', t: 'silver', act: true, u: 'km', f: (tl, ex) => actBest(ex.act, (x) => x.km, 6) },
+  { k: 'km8', g: 'corsa', e: '🏃', n: 'Maratoneta', d: '8 km in una partita.', t: 'gold', act: true, u: 'km', f: (tl, ex) => actBest(ex.act, (x) => x.km, 8) },
+  { k: 'vel22', g: 'corsa', e: '🐇', n: 'Scattista', d: 'Velocità massima di 22 km/h in una partita.', t: 'bronze', act: true, u: 'km/h', f: (tl, ex) => actBest(ex.act, (x) => x.vmax, 22) },
+  { k: 'vel26', g: 'corsa', e: '🏹', n: 'Freccia', d: 'Velocità massima di 26 km/h in una partita.', t: 'silver', act: true, u: 'km/h', f: (tl, ex) => actBest(ex.act, (x) => x.vmax, 26) },
+  { k: 'vel30', g: 'corsa', e: '⚡', n: 'Fulmine', d: 'Velocità massima di 30 km/h in una partita.', t: 'gold', act: true, u: 'km/h', f: (tl, ex) => actBest(ex.act, (x) => x.vmax, 30) },
+  { k: 'tot25', g: 'corsa', e: '👣', n: 'Fondista', d: '25 km in tutto, partita dopo partita.', t: 'bronze', act: true, u: 'km', f: (tl, ex) => actSum(ex.act, 25) },
+  { k: 'tot100', g: 'corsa', e: '💯', n: 'Cento chilometri', d: '100 km in tutto.', t: 'silver', act: true, u: 'km', f: (tl, ex) => actSum(ex.act, 100) },
+  { k: 'tot250', g: 'corsa', e: '🗺️', n: 'Giro d\'Italia', d: '250 km in tutto.', t: 'gold', act: true, u: 'km', f: (tl, ex) => actSum(ex.act, 250) },
   { k: 'coppia', g: 'team', e: '💞', n: 'Coppia d\'oro', d: 'Affinità 50 o più con un compagno dello stesso gruppo.', t: 'silver', f: (tl, ex) => { const v = Math.round(ex.aff || 0); return { done: v >= 50, at: null, cur: Math.min(v, 50), max: 50 }; } },
   { k: 'organizzatore', g: 'team', e: '📣', n: 'Organizzatore', d: 'Organizza 5 partite che poi si giocano.', t: 'bronze', f: (tl, ex) => { const o = ex.org || []; const n = o.length; return { done: n >= 5, at: n >= 5 ? o[4] : null, cur: Math.min(n, 5), max: 5 }; } },
   { k: 'compagnia', g: 'team', e: '🤝', n: 'Compagnia', d: '5 amici sull\'app.', t: 'bronze', fr: true, f: (tl, ex) => { const n = ex.friends || 0; return { done: n >= 5, at: null, cur: Math.min(n, 5), max: 5 }; } },
@@ -6842,17 +6879,31 @@ function raterMilestone(C, kind, n) {
 const friendsCount = (C) => Object.values(C.friendOf).filter((x) => x === 'friend').length;
 /* "Compagnia" vuole il numero di amici: i propri li conta l'app, quelli degli altri li dà il database (friend_count,
    solo il numero). Se non si sa (database non aggiornato), quel traguardo non si mostra. */
-const badgesFrom = (tl, ex) => BADGES.filter((b) => !b.fr || typeof ex.friends === 'number').map((b) => Object.assign({}, b, b.f(tl, ex)));
+const badgesFrom = (tl, ex) => BADGES.filter((b) => (!b.fr || typeof ex.friends === 'number') && (!b.act || Array.isArray(ex.act))).map((b) => Object.assign({}, b, b.f(tl, ex)));
+/* le attività dell'orologio di un giocatore nelle partite chiuse del gruppo aperto, dalla più vecchia (null se non si sanno) */
+function actTimeline(uid, C) {
+  if (!C.acts || !C.acts.ok) return null;
+  return C.acts.list
+    .filter((x) => x.uid === uid && x.data && C.matchesById[x.mid] && C.matchesById[x.mid].status === 'played')
+    .map((x) => ({ m: C.matchesById[x.mid], x }))
+    .sort((p, q) => mStart(p.m) - mStart(q.m))
+    .map(({ m, x }) => ({ date: m.date, km: numOr(x.data.km, 0), vmax: numOr(x.data.vmax, 0), mid: m.id }));
+}
+/* solo i traguardi della corsa di un giocatore nel gruppo aperto (null se le attività non si sanno) */
+const runBadges = (uid, C) => { const al = actTimeline(uid, C); return al ? BADGES.filter((b) => b.g === 'corsa').map((b) => Object.assign({}, b, b.f(null, { act: al }))) : null; };
+/* in tutti i gruppi, come le dà il database (act_career: solo giorno, ora, chilometri, velocità) */
+const actCareer = (rows) => (Array.isArray(rows) ? rows.map((x) => ({ date: x.d, time: x.t, km: nn(x.km), vmax: nn(x.v), mid: null }))
+  .sort((p, q) => Engine.matchTime({ date: p.date, time: p.time }) - Engine.matchTime({ date: q.date, time: q.time })) : null);
 const friendsFor = (uid, C, nf) => (uid === C.uid ? friendsCount(C) : typeof nf === 'number' ? nf : null);
 /* nel gruppo aperto */
 function badgesOf(uid, C, nf) {
   const top = C.aff.top(uid, 1)[0];
   const org = C.matches.filter((m) => m.by === uid && m.status === 'played').sort((x, y) => mStart(x) - mStart(y)).map((m) => m.date);
-  return badgesFrom(playerTimeline(uid, C), Object.assign({ aff: top ? top.v : 0, org, friends: friendsFor(uid, C, nf) }, raterGroup(uid, C)));
+  return badgesFrom(playerTimeline(uid, C), Object.assign({ aff: top ? top.v : 0, org, friends: friendsFor(uid, C, nf), act: actTimeline(uid, C) }, raterGroup(uid, C)));
 }
 /* in tutta la carriera */
-function careerBadges(uid, d, C, nf, rs) {
-  return badgesFrom(careerTimeline(d), { aff: Engine.affLevel(nn(d && d.aff)), org: (d && d.org) || [], friends: friendsFor(uid, C, nf), rv: rs && rs.rv, cv: rs && rs.cv });
+function careerBadges(uid, d, C, nf, rs, ac) {
+  return badgesFrom(careerTimeline(d), { aff: Engine.affLevel(nn(d && d.aff)), org: (d && d.org) || [], friends: friendsFor(uid, C, nf), rv: rs && rs.rv, cv: rs && rs.cv, act: actCareer(ac) });
 }
 const isNewBadge = (b) => { if (!b.done || !b.at) return false; const d = new Date(b.at + 'T12:00:00'); return Date.now() - d.getTime() < 8 * 86400000; };
 
@@ -6937,18 +6988,20 @@ function useBadges(pid, scope) {
   /* in tutte le partite: valutazioni date e confronti fatti in tutti i gruppi */
   const rs = useCached(all && pid ? 'rs|' + pid : '', 'rater_stats', { p_uid: pid });
   const mine = pid === C.uid;
+  /* corsa: chilometri e velocità delle partite chiuse in tutti i gruppi (se il database non è aggiornato, niente corsa qui) */
+  const ac = useCached(all && pid ? 'ac|' + pid : '', 'act_career', { p_uid: pid });
   /* per gli altri si aspetta anche il numero di amici, così il totale non cambia sotto gli occhi */
   const fc = useFriendCount(mine ? null : pid);
   const nf = fc ? fc.n : null;
   const waitFriends = !!pid && !mine && !fc;
   const groupView = (note) => ({ list: badgesOf(pid, C, nf), ready: true, scope: 'group', where: C.group ? 'Nelle partite di ' + C.group.name : '', note });
-  if (!all) return waitFriends ? { list: null, ready: false, scope: 'group' } : groupView();
-  if (!st || waitFriends || (pid && !rs)) return { list: null, ready: false, scope: 'all' };
+  if (!all) return waitFriends || !C.acts ? { list: null, ready: false, scope: 'group' } : groupView();
+  if (!st || waitFriends || (pid && (!rs || !ac))) return { list: null, ready: false, scope: 'all' };
   if (!st.ok) {
     if (st.missing && C.gid && C.isInGroup(pid)) return groupView('Per ora solo quelli di questo gruppo: quelli di tutte le partite arrivano con il prossimo aggiornamento del database.');
     return { list: null, ready: true, scope: 'all', err: st.missing ? 'missing' : 'err' };
   }
-  return { list: careerBadges(pid, st.d, C, nf, rs && rs.v), ready: true, scope: 'all', where: mine ? 'In tutte le tue partite, in tutti i tuoi gruppi' : 'In tutte le sue partite, in tutti i suoi gruppi' };
+  return { list: careerBadges(pid, st.d, C, nf, rs && rs.v, ac && ac.v), ready: true, scope: 'all', where: mine ? 'In tutte le tue partite, in tutti i tuoi gruppi' : 'In tutte le sue partite, in tutti i suoi gruppi' };
 }
 
 function Emblem({ b, s }) {
@@ -7062,7 +7115,8 @@ function BadgeSheet({ pid, bk, scope, onClose }) {
       <div class="small muted">Stemma ${TIER[b.t].toLowerCase()} · ${(BADGE_GROUPS.find((g) => g.k === b.g) || {}).l || ''} · ${B.scope === 'group' ? (C.group ? 'in ' + C.group.name : 'nel gruppo') : 'in tutte le partite'}</div>
       ${b.done
         ? html`<div class="note ok" style="justify-content:center"><${Icon} n="check" s="16" /><span>${pid === C.uid ? 'Raggiunto' : dispName(p) + ' l\'ha raggiunto'}${b.at ? ' il ' + fmtYmd(b.at) : ''}.</span></div>`
-        : html`<div class="note" style="justify-content:center"><span>${b.max > 1 ? 'A che punto: ' + b.cur + ' su ' + b.max + '.' : 'Ancora da raggiungere.'}</span></div>`}
+        : html`<div class="note" style="justify-content:center"><span>${b.max > 1 ? 'A che punto: ' + (b.u ? String(b.cur).replace('.', ',') + ' ' + b.u : b.cur) + ' su ' + b.max + (b.u ? ' ' + b.u : '') + '.' : 'Ancora da raggiungere.'}</span></div>`}
+      ${b.g === 'corsa' && html`<div class="tiny faint">Contano le attività caricate dall'orologio${B.scope === 'group' ? ' nelle partite chiuse del gruppo' : ', in tutti i ' + (pid === C.uid ? 'tuoi' : 'suoi') + ' gruppi'}.</div>`}
     </div>
   <//>`;
 }
@@ -13201,6 +13255,20 @@ function ActivityScreen({ mid, uid }) {
   const [busy, setBusy] = useState(false);
   const p = C.playersById[uid];
   const mine = uid === C.uid;
+  /* i traguardi della corsa raggiunti con questa partita: per i propri, coriandoli una volta sola */
+  const won = m && m.status === 'played' ? (runBadges(uid, C) || []).filter((b) => b.done && b.mid === mid) : [];
+  const wonKey = won.map((b) => b.k).join(',');
+  useEffect(() => {
+    if (!mine || !wonKey || !C.gid) return undefined;
+    const fresh = celebrateOnce('sc-cf-badges-' + C.gid, wonKey.split(','));
+    if (!fresh.length) return undefined;
+    const names = fresh.map((k) => (BADGES.find((b) => b.k === k) || {}).n).filter(Boolean);
+    const t = setTimeout(() => {
+      fireConfetti();
+      C.flash(names.length === 1 ? 'Nuovo traguardo: ' + names[0] + '!' : plural(names.length, 'nuovo traguardo', 'nuovi traguardi') + ': ' + names.join(', '));
+    }, 1200);
+    return () => clearTimeout(t);
+  }, [wonKey]);
   const title = mine ? 'La tua attività' : 'Attività di ' + (p ? dispName(p) : 'Ex giocatore');
   if (!m) return html`<${Page} title=${title} onBack=${C.back}><div class="card empty">Partita non trovata.</div><//>`;
   const sub = dayLong(m) + ' · ' + (m.field || 'campo da definire');
@@ -13238,6 +13306,10 @@ function ActivityScreen({ mid, uid }) {
     <${ActTiles} d=${a.data} />
     ${a.hr ? html`<${HrBlock} hr=${a.hr} mine=${mine} pub=${a.pub} onPub=${mine && C.canWrite ? setPub : null} busy=${busy} />`
       : !mine && a.hasHr ? html`<div class="note"><${Icon} n="lock" s="16" /><span>Il battito lo vede solo ${p ? dispName(p) : 'chi l\'ha caricato'}.</span></div>` : null}
+    ${won.length > 0 && html`<section class="sec act-won">
+      <div class="sec-h"><h2 class="h3">${won.length === 1 ? 'Traguardo raggiunto' : 'Traguardi raggiunti'}</h2><button class="link" onClick=${() => C.go({ t: 'badges', id: uid, scope: 'group' })}>Vedi tutti</button></div>
+      <div class="card"><div class="badges">${won.map((b) => html`<${BadgeTile} key=${b.k} b=${b} pid=${uid} scope="group" />`)}</div></div>
+    </section>`}
     <div class="tiny faint">${geoLine(m)}. GPS dell'orologio: la mappa è precisa a qualche metro, le zone del campo si leggono bene.</div>
     ${C.canWrite && html`<div class="act-tools">
       ${geo && side && html`<button class="btn sm" onClick=${flip}><${Icon} n="rotate" s="16" /> Porte al contrario? Gira il campo</button>`}
@@ -13702,7 +13774,7 @@ function HelpSheet({ onClose }) {
       <div><h3 class="h3">Confronto</h3><p class="muted">Due compagni di gruppo e una voce, per esempio il Tiro: tocchi chi è più forte, senza vedere i punteggi. Se scegli quello che ha la voce più bassa, lui sale di 2 e l'altro scende di 2; se scegli quello già più alto non cambia niente. "Uguali" li avvicina di 1, "Salta" passa alla coppia dopo. La stessa coppia sulla stessa voce te la riproponiamo dopo un mese. In tutto i confronti spostano una voce al massimo di ${Engine.CMP_CAP} punti, e come le valutazioni invecchiano: contano finché quel giocatore non riceve ${Engine.WINDOW} valutazioni più nuove. Lo trovi in home, nella scheda Giocatori e alla fine del riepilogo della partita; nelle stats di ognuno un numerino accanto alla voce dice di quanto l'hanno spostata.</p></div>
       <div><h3 class="h3">Gruppi e stats generali</h3><p class="muted">Partite, storico, messaggi e valutazioni sono di ogni gruppo. Puoi stare in più gruppi: cambi gruppo toccando il suo nome in alto. Nella scheda Giocatori vedi i membri del gruppo oppure tutti gli iscritti all'app. Le stats nel gruppo vengono dalle valutazioni e dai confronti di quel gruppo; le stats generali da quelli di tutti i gruppi, sempre con le ultime ${Engine.WINDOW} valutazioni per voce e l'autovalutazione.</p></div>
       <div><h3 class="h3">Affinità</h3><p class="muted">Più partite due giocatori vincono (o pareggiano) nella stessa squadra, più cresce la loro affinità, piano piano: una vittoria vale 1, un pareggio mezzo, le sconfitte non tolgono niente. Si arriva a circa 28 dopo 10 partite positive insieme, 57 dopo 25, 81 dopo 50 (massimo 100). Una squadra di compagni affiatati prende fino a +${Engine.AFF_BONUS} punti sul valore medio, e l'app ne tiene conto quando fa le squadre.</p></div>
-      <div><h3 class="h3">Traguardi e card</h3><p class="muted">Giocando si sbloccano gli stemmi (prima tripletta, 10 presenze, primo MVP, porta inviolata…), uno per ogni traguardo; altri arrivano valutando i compagni (10, 50, 200 valutazioni) e facendo i confronti (50, 250, 1000). Nel profilo di ciascuno si vedono i nuovi e i più importanti; con "Vedi tutti" ci sono tutti, divisi per tipo. Nella vista "Nel gruppo" contano le partite del gruppo; in "Generali", e per chi non è nel tuo gruppo, tutte le partite in tutti i gruppi. Toccando il numero grande della card si apre la card a tutto schermo; toccandola si gira e mostra le ${VOCI.length} voci. La tua la puoi condividere come immagine.</p></div>
+      <div><h3 class="h3">Traguardi e card</h3><p class="muted">Giocando si sbloccano gli stemmi (prima tripletta, 10 presenze, primo MVP, porta inviolata…), uno per ogni traguardo; altri arrivano valutando i compagni (10, 50, 200 valutazioni) e facendo i confronti (50, 250, 1000), e quelli della Corsa caricando le attività dell'orologio (chilometri in una partita, velocità massima, chilometri in tutto). Nel profilo di ciascuno si vedono i nuovi e i più importanti; con "Vedi tutti" ci sono tutti, divisi per tipo. Nella vista "Nel gruppo" contano le partite del gruppo; in "Generali", e per chi non è nel tuo gruppo, tutte le partite in tutti i gruppi. Toccando il numero grande della card si apre la card a tutto schermo; toccandola si gira e mostra le ${VOCI.length} voci. La tua la puoi condividere come immagine.</p></div>
       <div><h3 class="h3">Locandina e risultato</h3><p class="muted">Nella scheda Campo di una partita c'è la locandina da mandare nel gruppo: giorno, campo e formazioni con i colori delle maglie. Dopo la partita, dai Dettagli si condivide il risultato con marcatori e MVP. Ci sono solo i soprannomi, senza foto.</p></div>
       <div><h3 class="h3">Numero di maglia</h3><p class="muted">Lo scegli in Modifica profilo, da 1 a 99: si vede sulla card, sul campo e nelle squadre.</p></div>
       <div><h3 class="h3">Infortuni</h3><p class="muted">Segnalo dal tuo profilo: cerotto se è lieve, croce rossa se è grave. Lo vedono tutti gli iscritti e resta finché non lo togli tu; superata la data di rientro, l'app te lo ricorda. Nelle squadre conti ${CFG.INJ_LIGHT} punti in meno col cerotto e ${CFG.INJ_BAD} con la croce rossa.</p></div>
@@ -13711,7 +13783,7 @@ function HelpSheet({ onClose }) {
       <div><h3 class="h3">Notifiche delle partite</h3><p class="muted">Con le notifiche attive ti avvisiamo quando c'è una nuova partita o un sondaggio, quando il sondaggio sceglie il giorno, quando un amico ti invita, quando si libera un posto e tocca a te, quando chi organizza ti manda in panchina, se la partita cambia o viene annullata, quando si vota l'MVP e il giorno prima della partita. Si spengono in Impostazioni → Notifiche, lasciando quelle dei messaggi.</p></div>
       <div><h3 class="h3">Link e QR d'invito</h3><p class="muted">Dal gruppo (Invita) e dalla partita (Link e QR) mandi il link su WhatsApp o fai inquadrare il QR. Con il link di un amministratore del gruppo si entra subito; con quello degli altri si chiede di entrare. Chi non è ancora iscritto si iscrive e poi arriva lì. L'amministratore può rifare il link: quello vecchio fa solo chiedere di entrare.</p></div>
       <div><h3 class="h3">Pronostici</h3><p class="muted">Quando le squadre sono fatte, nei Dettagli della partita scrivi il risultato che prevedi, fino al fischio d'inizio. Quelli degli altri si vedono a partita iniziata. Risultato esatto 3 punti, esito giusto (vittoria o pareggio) 1 punto. La classifica è nello Storico, in Classifiche → Pronostici, con gli esiti indovinati dall'app: riesci a batterla? Le stats non cambiano.</p></div>
-      <div><h3 class="h3">Corsa e mappa termica</h3><p class="muted">Se giochi con un orologio GPS (Garmin, Coros, Polar, Suunto…), avvia l'attività all'aperto con il GPS acceso e, dopo la partita, caricala dai Dettagli: va bene lo .zip che dà Garmin Connect con «Esporta originale» (sul sito, anche dal telefono), o un file .FIT, .GPX o .TCX. Il telefono legge il file e tiene solo i minuti passati in campo, senza il tragitto: chilometri, velocità massima (media di 3 secondi, per non contare i salti del GPS), scatti sopra i 18 km/h, corsa veloce sopra i 14 km/h, battito e la mappa termica. Si salvano solo i numeri e la mappa (caselle di 2 metri), mai la traccia GPS. Numeri e mappa li vedono i compagni del gruppo; il battito solo tu, finché non spunti «Fai vedere il battito ai compagni». Il campo, cioè dove sta, com'è girato e quanto è grande, si ricava dalle attività caricate: più sono, più è preciso. Se non torna, chiunque lo sistema a mano da «Sistema il campo»; vale per tutta la partita e per le prossime su quel campo. In basso c'è sempre la porta che difendevi: se è al contrario, «Gira il campo». Il GPS dell'orologio sbaglia di qualche metro: la mappa dice bene in che zona hai giocato, non il punto esatto. Le classifiche dei chilometri e della velocità sono nello Storico.</p></div>
+      <div><h3 class="h3">Corsa e mappa termica</h3><p class="muted">Se giochi con un orologio GPS (Garmin, Coros, Polar, Suunto…), avvia l'attività all'aperto con il GPS acceso e, dopo la partita, caricala dai Dettagli: va bene lo .zip che dà Garmin Connect con «Esporta originale» (sul sito, anche dal telefono), o un file .FIT, .GPX o .TCX. Il telefono legge il file e tiene solo i minuti passati in campo, senza il tragitto: chilometri, velocità massima (media di 3 secondi, per non contare i salti del GPS), scatti sopra i 18 km/h, corsa veloce sopra i 14 km/h, battito e la mappa termica. Si salvano solo i numeri e la mappa (caselle di 2 metri), mai la traccia GPS. Numeri e mappa li vedono i compagni del gruppo; il battito solo tu, finché non spunti «Fai vedere il battito ai compagni». Con chilometri e velocità si raggiungono anche i traguardi della Corsa, che come gli altri traguardi si vedono nel profilo. Il campo, cioè dove sta, com'è girato e quanto è grande, si ricava dalle attività caricate: più sono, più è preciso. Se non torna, chiunque lo sistema a mano da «Sistema il campo»; vale per tutta la partita e per le prossime su quel campo. In basso c'è sempre la porta che difendevi: se è al contrario, «Gira il campo». Il GPS dell'orologio sbaglia di qualche metro: la mappa dice bene in che zona hai giocato, non il punto esatto. Le classifiche dei chilometri e della velocità sono nello Storico.</p></div>
       <div><h3 class="h3">Colori e home</h3><p class="muted">In Impostazioni scegli il colore dell'app, l'ordine delle sezioni della home, quelle da nascondere e con che scheda si apre l'app. Valgono per quel telefono.</p></div>
       <div><h3 class="h3">Addobbi delle feste</h3><p class="muted">Nei giorni di festa l'app si addobba: Halloween, la neve dall'8 dicembre al 6 gennaio, Natale, Capodanno, Befana, Carnevale, San Valentino, Pasqua e Pasquetta, Ferragosto. Il disegno accanto al titolo, se lo tocchi, rifà l'effetto. Si spengono in Impostazioni.</p></div>
       <div><h3 class="h3">Messaggi</h3><p class="muted">Nella scheda Messaggi ci sono la chat di ogni tuo gruppo e le chat private con i compagni di gruppo e gli amici: le private le leggete solo voi due. Puoi mandare foto, GIF e sticker, emoji e vocali (tieni premuto il microfono; scorri a sinistra per annullare, in su per continuare senza tenere). Tieni premuto un messaggio per reagire, rispondere, copiarlo, inoltrarlo in un'altra chat, modificarlo nei primi 15 minuti o eliminarlo; trascinalo verso destra per rispondere al volo. Con @ chiami qualcuno del gruppo. Una spunta: inviato; due grigie: arrivato; due blu: letto da tutti (tenendo premuto un tuo messaggio, Info dice chi l'ha letto). Le notifiche si attivano da Impostazioni; una chat si silenzia toccando il suo nome in alto.</p></div>
@@ -14094,7 +14166,8 @@ function App() {
   const [actFull, setActFull] = useState({});
   const actSeq = useRef(0);
   const loadActs = async () => {
-    if (!be || !be.db || typeof be.db.rpc !== 'function' || !validGid) return;
+    if (!be || !be.db || !validGid) return;
+    if (typeof be.db.rpc !== 'function') { setActs({ ok: false, gid: validGid, list: [] }); return; }
     const db0 = be.db, my = ++actSeq.current, g0 = validGid;
     try {
       const r = await db0.rpc('act_list', { p_gid: g0 });
@@ -14397,7 +14470,7 @@ const READ_ONLY_FN = new Set(['is_app_admin', 'global_votes', 'player_career', '
   /* confronti: stanno in una tabella loro */
   'cmp_state', 'cmp_vote', 'rater_stats',
   /* attività dall'orologio: stanno in una tabella loro (la forma del campo si scrive nella partita, a parte) */
-  'act_list', 'act_set', 'act_vis', 'act_del',
+  'act_list', 'act_set', 'act_vis', 'act_del', 'act_career',
   /* chat: i cambiamenti arrivano col tempo reale, non serve ricaricare tutto */
   'chat_inbox', 'chat_react', 'chat_edit', 'chat_delete', 'chat_seen', 'chat_mute', 'push_register', 'push_unregister', 'push_devices']);
 

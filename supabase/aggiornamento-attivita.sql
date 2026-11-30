@@ -15,6 +15,9 @@
 --      act_del (elimina la propria; gli amministratori dell'app anche quelle degli altri),
 --      act_list (le attività del gruppo: il battito degli altri solo se l'hanno reso visibile).
 --   3. pulizia: eliminando una partita, un profilo o un gruppo spariscono anche le sue attività.
+--   4. act_career (30 novembre, seconda parte): per i traguardi della corsa in "tutte le partite", come
+--      player_career per gli altri traguardi: di una persona, in tutti i suoi gruppi, solo giorno, ora,
+--      chilometri e velocità massima delle partite chiuse. Mai il battito, mai la mappa.
 -- La forma del campo e la porta di ogni squadra stanno nel documento della partita (geo), come il resto.
 -- ============================================================
 
@@ -167,9 +170,24 @@ drop trigger if exists docs_act_cleanup on public.docs;
 create trigger docs_act_cleanup after delete on public.docs
   for each row when (old.col in ('matches', 'players', 'groups')) execute function public.act_cleanup();
 
+-- 4. traguardi della corsa: le attività di una persona nelle partite chiuse, in tutti i suoi gruppi
+--    (come player_career: solo i numeri che servono ai traguardi, in ordine di giorno)
+create or replace function public.act_career(p_uid text) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select case when auth.uid() is null or coalesce(p_uid, '') = '' then '[]'::jsonb else coalesce((
+    select jsonb_agg(jsonb_build_object('d', d.data ->> 'date', 't', x.t, 'km', a.data -> 'km', 'v', a.data -> 'vmax')
+                     order by d.data ->> 'date', x.t)
+      from activities a
+      join docs d on d.path = 'g/' || a.gid || '/matches/' || a.mid
+      cross join lateral (select coalesce(nullif(d.data ->> 'time', ''), '21:00') as t) x
+     where a.uid = p_uid and d.data ->> 'status' = 'played'), '[]'::jsonb) end;
+$$;
+revoke all on function public.act_career(text) from public, anon;
+grant execute on function public.act_career(text) to authenticated;
+
 -- l'app vede subito le funzioni nuove
 notify pgrst, 'reload schema';
 
 select 'Aggiornamento attività completato' as esito,
-       (select count(*) from pg_proc where proname in ('act_set', 'act_vis', 'act_del', 'act_list')) as funzioni,
+       (select count(*) from pg_proc where proname in ('act_set', 'act_vis', 'act_del', 'act_list', 'act_career')) as funzioni,
        (select count(*) from pg_trigger where tgname = 'docs_act_cleanup') as pulizia_attiva;
