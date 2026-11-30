@@ -47,7 +47,7 @@ const script = fs.readFileSync(new URL('../../supabase/aggiornamento-attivita.sq
 await db.exec(script);
 await db.exec(script);
 const res = await db.query(script.slice(script.indexOf("select 'Aggiornamento attività completato'")));
-check(res.rows[0] && Number(res.rows[0].funzioni) === 4 && Number(res.rows[0].pulizia_attiva) === 1, 'lo script si esegue (anche due volte): 4 funzioni e la pulizia');
+check(res.rows[0] && Number(res.rows[0].funzioni) === 5 && Number(res.rows[0].pulizia_attiva) === 1, 'lo script si esegue (anche due volte): 5 funzioni e la pulizia');
 
 // persone, gruppi, partite
 const U = (n) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
@@ -153,6 +153,22 @@ check(l.length === 2 && !byU(l, P2), 'ed è sparita');
 ok(await as(AADM, 'admin@app.it', 'select act_del($1, $2, $3)', ['G1', 'PL', P3]), 'un amministratore dell\'app elimina quella di un altro');
 l = await list(P1, 'PL');
 check(l.length === 1 && byU(l, P1), 'resta solo la prima');
+
+// --- traguardi: le proprie attività delle partite chiuse, in tutti i propri gruppi
+await put('members/G9~' + P1, { status: 'active', role: 'member' });
+await put('g/G9/matches/X9', { date: ymdRome(now - 20 * DAY), time: '20:30', status: 'played', format: 5, rsvp: { [P1]: { s: 'in' } }, final: { ids: [P1] } });
+ok(await set(P1, 'X9', DATA(4.1, { vmax: 22.5 }), null, false, 'G9'), 'P1 ha un\'attività anche in un altro gruppo');
+const career = async (who, of) => { const r = await as(who, '', 'select act_career($1) as c', [of]); return r.ok ? r.rows[0].c : r; };
+let c = await career(P1, P1);
+check(Array.isArray(c) && c.length === 2 && c[0].km === 4.1 && c[0].v === 22.5 && c[0].t === '20:30' && c[1].km === 6.4,
+  'act_career: le attività delle partite chiuse, in tutti i gruppi, in ordine di giorno (' + JSON.stringify(c) + ')');
+check(c.every((x) => !('g' in x) && !('hr' in x) && Object.keys(x).length === 4), 'solo giorno, ora, chilometri e velocità: niente battito, niente mappa');
+c = await career(P2, P1);
+check(Array.isArray(c) && c.length === 2, 'come gli altri traguardi, quelli di P1 li vede anche un compagno');
+c = await career(P2, P2);
+check(Array.isArray(c) && c.length === 0, 'P2 non ha attività in partite chiuse: niente');
+c = await career(null, P1);
+check(!Array.isArray(c) || c.length === 0, 'senza accesso: niente');
 
 // --- pulizia
 await set(P2, 'PL', DATA(5));

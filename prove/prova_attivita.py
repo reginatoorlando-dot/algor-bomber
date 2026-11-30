@@ -206,6 +206,11 @@ async def upload(page, name, data, mime='application/octet-stream'):
     await page.wait_for_timeout(2500)
 
 
+async def badge_names(loc):
+    """i nomi degli stemmi raggiunti (dall'etichetta del pulsante: «Nome: raggiunto»)"""
+    return [(await b.get_attribute('aria-label')).rsplit(':', 1)[0] for b in await loc.locator('button.badge.done').all()]
+
+
 async def back(page):
     await page.get_by_role('button', name='Indietro').first.click()
     await page.wait_for_timeout(700)
@@ -302,6 +307,14 @@ async def main():
         await page.get_by_role('button', name='Salva l\'attività').click()
         await page.wait_for_timeout(1800)
         check(await page.locator('h1', has_text='La tua attività').count() == 1 and await page.locator('svg.pitch image.heat-img').count() == 1, 'salvata, si vede la mia attività con la mappa')
+        # i traguardi della corsa raggiunti con questa partita, festeggiati una volta
+        won = page.locator('section.act-won')
+        won_names = await badge_names(won)
+        expect = {'Primi passi', 'Motorino', 'Polmoni d\'acciaio', 'Scattista'}
+        check(await won.count() == 1 and expect <= set(won_names) and 'Freccia' not in won_names and 'Fondista' not in won_names,
+              'sotto i numeri, i traguardi della corsa raggiunti con questa partita: ' + ', '.join(won_names))
+        toast = await page.locator('.toast').all_inner_texts()
+        check(any('nuovi traguardi' in x for x in toast), 'con i coriandoli e l\'avviso dei traguardi nuovi: ' + ' / '.join(toast))
         check(await page.locator('.chip', has_text='Lo vedi solo tu').count() == 1, 'il battito è ancora solo mio')
         await page.get_by_label('Fai vedere il battito ai compagni').check()
         await page.wait_for_timeout(900)
@@ -317,6 +330,9 @@ async def main():
         check(km2 == km, f'dallo .zip di Garmin escono gli stessi numeri ({km2})')
         await page.get_by_role('button', name='Salva l\'attività').click()
         await page.wait_for_timeout(1800)
+        toast = await page.locator('.toast').all_inner_texts()
+        check(await page.locator('section.act-won button.badge.done').count() == len(won_names) and not any('traguard' in x for x in toast),
+              'ricaricandola, gli stessi traguardi e niente festa doppia: ' + ' / '.join(toast))
         await back(page)
         rows = await sec_rows(page)
         mine = [x for x in rows if 'Tu' in x]
@@ -409,6 +425,29 @@ async def main():
         await page.wait_for_timeout(900)
         corsa = page.locator('section.sec', has=page.locator('h2', has_text='Corsa'))
         check(await corsa.count() == 1 and 'km' in await corsa.inner_text(), 'nel profilo c\'è la mia corsa')
+
+        # --- i traguardi della corsa: nel gruppo e in tutte le partite
+        async def run_badges(where):
+            await page.locator('section.sec', has=page.locator('h2', has_text='Traguardi')).get_by_role('button', name='Vedi tutti').click()
+            await page.wait_for_timeout(900)
+            sec = page.locator('section.sec', has=page.locator('h2', has_text=re.compile(r'^Corsa$')))
+            chip = (await sec.locator('.chip').inner_text()) if await sec.count() == 1 else ''
+            done = await badge_names(sec)
+            check(re.fullmatch(r'\d+/10', chip) is not None and set(done) == set(won_names),
+                  f'{where}: tra i Traguardi c\'è la Corsa ({chip}), con quelli raggiunti: ' + ', '.join(done))
+            await sec.get_by_role('button', name='Cento chilometri: da raggiungere').click()
+            await page.wait_for_timeout(500)
+            txt = await page.locator('.sheet').inner_text()
+            check(re.search(r'A che punto: \d+,\d km su 100 km\.', txt) is not None and 'Contano le attività caricate dall\'orologio' in txt,
+                  f'{where}: la scheda dice a che punto sei, in km: ' + txt.split('\n')[-2:][0])
+            await page.locator('.sheet').get_by_role('button', name='Chiudi').click()
+            await page.wait_for_timeout(300)
+            await page.screenshot(path=out('attivita-traguardi-' + where.replace(' ', '-') + '.png'), full_page=True)
+            await back(page)
+        await run_badges('nel gruppo')
+        await page.locator('.seg button', has_text='Generali').first.click()
+        await page.wait_for_timeout(900)
+        await run_badges('in tutte le partite')
 
         bad = console_errors(errors)
         check(not bad, 'nessun errore in console' + ''.join('\n     ' + e for e in bad[:5]))
