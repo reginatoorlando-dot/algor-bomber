@@ -195,8 +195,10 @@ def gpx_file(recs):
 
 
 def tcx_file(recs):
+    # come il .TCX di Garmin Connect: con la distanza dell'orologio (DistanceMeters) se c'è
     pts = ''.join(f'<Trackpoint><Time>{iso(r["t"])}</Time><Position><LatitudeDegrees>{r["la"]:.7f}</LatitudeDegrees><LongitudeDegrees>{r["lo"]:.7f}</LongitudeDegrees></Position>'
-                  f'<HeartRateBpm><Value>{r["hr"]}</Value></HeartRateBpm><Extensions><ns3:TPX><ns3:Speed>{r["sp"]:.3f}</ns3:Speed></ns3:TPX></Extensions></Trackpoint>' for r in recs)
+                  + (f'<DistanceMeters>{r["di"]:.1f}</DistanceMeters>' if 'di' in r else '')
+                  + f'<HeartRateBpm><Value>{r["hr"]}</Value></HeartRateBpm><Extensions><ns3:TPX><ns3:Speed>{r["sp"]:.3f}</ns3:Speed></ns3:TPX></Extensions></Trackpoint>' for r in recs)
     return ('<?xml version="1.0" encoding="UTF-8"?><TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2" '
             'xmlns:ns3="http://www.garmin.com/xmlschemas/ActivityExtension/v2"><Activities><Activity Sport="Running"><Lap><Track>' + pts + '</Track></Lap></Activity></Activities></TrainingCenterDatabase>').encode()
 
@@ -274,7 +276,7 @@ async def main():
         r = await read(fit_compressed(irregular))
         check(r.get('n') == 900 and r['t1'] == irregular[-1]['t'], 'le intestazioni compresse (tempo a scarti) danno i tempi giusti')
         r = await read(zipped('21012345678_ACTIVITY.fit', fit))
-        check(r.get('n') == len(recs) and r['src'] == 'fit', 'lo .zip di Garmin («Esporta originale») si apre')
+        check(r.get('n') == len(recs) and r['src'] == 'fit', 'lo .zip di Garmin («Esporta file», un tempo «Esporta originale») si apre')
         r = await read(gpx_file(recs))
         check(r.get('n') == len(recs) and r['src'] == 'gpx' and r['hr'] == recs[400]['hr'] and r['sp'] is None, 'il .GPX si legge, con il battito')
         r = await read(tcx_file(recs))
@@ -389,11 +391,13 @@ async def main():
         #     o se i punti sono radi (registrazione «intelligente»), conta la distanza che ha contato lui
         wd = watch_distance(recs)
         for what, fit_x in (('con la velocità che sbaglia', fit_file([dict(r, vs=r['sp'] + 0.4) for r in wd])),
-                            ('con la registrazione «intelligente»', fit_file(smart_recording(wd)))):
+                            ('con la registrazione «intelligente»', fit_file(smart_recording(wd))),
+                            ('dal .TCX di Garmin (con la sua distanza), anche con la velocità che sbaglia', tcx_file([dict(r, sp=r['sp'] + 0.4) for r in wd]))):
             await sec.locator('button.act-row', has_text='Tu').first.click()
             await page.wait_for_timeout(1000)
-            await upload(page, 'calcetto.fit', fit_x)
+            await upload(page, 'calcetto.tcx' if 'TCX' in what else 'calcetto.fit', fit_x)
             kx, mx = await tile(page, 'km in campo'), await tile(page, 'minuti in campo')
+            check(await page.locator('.act-nodist').count() == 0, f'{what}: nessun avviso, la distanza dell\'orologio c\'è')
             check(kx is not None and abs(kx - truth['km']) / truth['km'] < 0.01 and mx is not None and abs(mx - truth['min']) <= 1,
                   f'{what}: {kx} km in {mx} minuti, come l\'orologio ({truth["km"]:.2f} km in {truth["min"]})')
             await leave_preview(page)
@@ -464,8 +468,8 @@ async def main():
         check(kg is not None and abs(kg - truth['km']) / truth['km'] < 0.08, f'dal .GPX senza velocità: {kg} km (veri {truth["km"]:.2f})')
         nodist = page.locator('.act-nodist')
         check(await nodist.count() == 1 and 'non c\'è la distanza dell\'orologio' in await nodist.inner_text()
-              and await nodist.get_by_role('button', name='Carica lo .zip originale').count() == 1,
-              'con il .GPX l\'app avvisa che i km sono ricostruiti dai punti, e propone lo .zip originale')
+              and await nodist.get_by_role('button', name='Carica lo .zip di Garmin').count() == 1 and '«Esporta file»' in await nodist.inner_text(),
+              'con il .GPX l\'app avvisa che i km sono ricostruiti dai punti, e propone lo .zip di «Esporta file»')
         when = await page.locator('.act-when').inner_text()
         check('registrato' not in when, 'e non dice «l\'orologio ha registrato», perché nel .GPX la distanza non c\'è: ' + when)
         vg = await tile(page, 'velocità massima')
