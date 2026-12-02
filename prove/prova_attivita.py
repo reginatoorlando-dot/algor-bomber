@@ -82,6 +82,23 @@ def activity(start_ms, minutes=50):
     return recs, dict(km=km / 1000, vmax=25.2, spr=minutes, hr=150, min=minutes, kmAll=(km + 2 * 468) / 1000)
 
 
+def watch_distance(recs):
+    """la distanza che conta l'orologio, secondo per secondo (come la mostra Garmin)"""
+    out, d = [], 0.0
+    for i, r in enumerate(recs):
+        if i:
+            dt = (r['t'] - recs[i - 1]['t']) / 1000
+            if dt <= 10:
+                d += recs[i - 1]['sp'] * dt
+        out.append(dict(r, di=d))
+    return out
+
+
+def smart_recording(recs):
+    """come la registrazione «intelligente» dei Garmin: un punto quando cambia il passo, se no ogni 7 secondi"""
+    return [r for i, r in enumerate(recs) if i in (0, len(recs) - 1) or (r['t'] // 1000) % 7 == 0 or r['sp'] != recs[i - 1]['sp']]
+
+
 # ---------- file .FIT, .GPX, .TCX, .zip ----------
 def crc16(data):
     T = [0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401, 0xA001, 0x6C00, 0x7800, 0xB401, 0x5000, 0x9C01, 0x8801, 0x4400]
@@ -135,9 +152,11 @@ def fit_file(recs, dev=False, big=False):
             dt = (r['t'] - recs[i - 1]['t']) / 1000
             if dt <= 10:
                 dist += recs[i - 1]['sp'] * dt
+        # la distanza e la velocità scritte: quelle dell'orologio se date (r['di'], r['vs']), se no dai punti
+        di, vs = r.get('di', dist), r.get('vs', r['sp'])
         b.append(0x01)
         b.extend(struct.pack(e + 'IiiBIIH', fit_ts(r), semi(r['la']), semi(r['lo']), r['hr'] if r['hr'] is not None else 0xFF,
-                             int(round(dist * 100)), int(round(r['sp'] * 1000)), int(round(r['sp'] * 1000))))
+                             int(round(di * 100)), int(round(vs * 1000)), int(round(vs * 1000))))
         if dev:
             b.extend(b'\x00\x00')
     define(3, 18, [(5, 1, 0x00)])
@@ -213,6 +232,13 @@ async def badge_names(loc):
 
 async def back(page):
     await page.get_by_role('button', name='Indietro').first.click()
+    await page.wait_for_timeout(700)
+
+
+async def leave_preview(page):
+    """dall'anteprima non salvata: Indietro e «Esci senza salvare»"""
+    await back(page)
+    await page.locator('.sheet').get_by_role('button', name='Esci senza salvare').click()
     await page.wait_for_timeout(700)
 
 
@@ -304,6 +330,18 @@ async def main():
         check(await box.count() == 1 and not await box.is_checked(), 'il battito parte privato: «Fai vedere il battito ai compagni» non è spuntato')
         check(await page.locator('.chip', has_text='Lo vedi solo tu').count() == 1, 'e lo dice')
         await page.screenshot(path=out('attivita-anteprima.png'), full_page=True)
+        # «Salva» si vede subito, senza scorrere, e dice i chilometri
+        save_btn = page.get_by_role('button', name=re.compile('^Salva l\'attività'))
+        sb = await save_btn.bounding_box()
+        vh = page.viewport_size['height']
+        check(sb is not None and 0 < sb['y'] and sb['y'] + sb['height'] <= vh and re.search(r'· \d+,\d\d km$', await save_btn.inner_text()) is not None,
+              'il pulsante «' + (await save_btn.inner_text()) + '» si vede subito in fondo allo schermo, senza scorrere')
+        # uscire senza salvare: l'app lo chiede
+        await back(page)
+        check(await page.locator('.sheet', has_text='Esci senza salvare?').count() == 1, 'tornando indietro senza salvare, l\'app chiede se uscire lo stesso')
+        await page.locator('.sheet').get_by_role('button', name='Resta').click()
+        await page.wait_for_timeout(500)
+        check(await page.locator('h1', has_text='La tua attività').count() == 1 and await tile(page, 'km in campo') == km, '«Resta»: l\'anteprima è ancora lì')
         await page.get_by_role('button', name='Salva l\'attività').click()
         await page.wait_for_timeout(1800)
         check(await page.locator('h1', has_text='La tua attività').count() == 1 and await page.locator('svg.pitch image.heat-img').count() == 1, 'salvata, si vede la mia attività con la mappa')
@@ -337,6 +375,22 @@ async def main():
         rows = await sec_rows(page)
         mine = [x for x in rows if 'Tu' in x]
         check(len(rows) == 9 and len(mine) == 1, f'nella partita: 9 attività, la mia una volta sola ({len(rows)}, {len(mine)})')
+
+        # --- i chilometri sono quelli dell'orologio: anche se la sua velocità sbaglia (+0,4 m/s, come il GPS da fermi)
+        #     o se i punti sono radi (registrazione «intelligente»), conta la distanza che ha contato lui
+        wd = watch_distance(recs)
+        for what, fit_x in (('con la velocità che sbaglia', fit_file([dict(r, vs=r['sp'] + 0.4) for r in wd])),
+                            ('con la registrazione «intelligente»', fit_file(smart_recording(wd)))):
+            await sec.locator('button.act-row', has_text='Tu').first.click()
+            await page.wait_for_timeout(1000)
+            await upload(page, 'calcetto.fit', fit_x)
+            kx, mx = await tile(page, 'km in campo'), await tile(page, 'minuti in campo')
+            check(kx is not None and abs(kx - truth['km']) / truth['km'] < 0.01 and mx is not None and abs(mx - truth['min']) <= 1,
+                  f'{what}: {kx} km in {mx} minuti, come l\'orologio ({truth["km"]:.2f} km in {truth["min"]})')
+            await leave_preview(page)
+            mine = [x for x in await sec_rows(page) if 'Tu' in x]
+            check(len(mine) == 1 and (str(km).replace('.', ',') if len(str(km).split('.')[-1]) == 2 else f'{km:.2f}'.replace('.', ',')) in mine[0],
+                  'uscendo senza salvare si torna alla partita e resta quella salvata: ' + (mine[0] if mine else '?'))
         check(await page.locator('section.act-sec').get_by_role('button', name='Carica il file dell\'orologio').count() == 0, 'e non chiede più di caricarla')
 
         # --- il campo: sistemato a mano, poi di nuovo stimato
@@ -393,7 +447,7 @@ async def main():
         await page.wait_for_timeout(2000)
         check(await tile(page, 'km in campo') == km, 'e si può usare lo stesso')
         check(await page.get_by_text('partita precedente su questo campo').count() == 1, 'con il campo di Le Giraffe preso dalla partita precedente')
-        await back(page)
+        await leave_preview(page)
         await upload(page, 'calcetto.gpx', gpx_file(recs), 'application/gpx+xml')
         await page.get_by_role('button', name='È questa: usala lo stesso').click()
         await page.wait_for_timeout(2500)
@@ -402,7 +456,7 @@ async def main():
         vg = await tile(page, 'velocità massima')
         check(vg is not None and abs(vg - truth['vmax']) < 3.5, f'velocità massima dal .GPX {vg} km/h (vera {truth["vmax"]})')
         check(await page.get_by_role('button', name='Gira il campo').count() == 1, 'qui la porta non si sa ancora: c\'è «Gira il campo»')
-        await back(page)
+        await leave_preview(page)
         await upload(page, 'note.txt', b'ciao', 'text/plain')
         check(await page.get_by_text('Questo file non si legge').count() == 1, 'un file qualsiasi: «Questo file non si legge»')
         await back(page)

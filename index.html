@@ -2754,17 +2754,41 @@ const Gps = (() => {
       const a = [V[i - 1], x, V[i + 1]].filter((z) => z && z.v != null).map((z) => z.v);
       return { t: x.t, v: a.length ? median(a) : null };
     });
-    let dist = 0, dur = 0, hi = 0;
+    let dist = 0, hi = 0;
     for (let i = 1; i < vm.length; i++) {
       const dt = (vm[i].t - vm[i - 1].t) / 1000;
       if (dt <= 0 || dt > 10) continue;
-      dur += dt;
       const a = vm[i - 1].v, b = vm[i].v;
       const v = a != null && b != null ? (a + b) / 2 : a != null ? a : b;
       if (v == null) continue;
       dist += v * dt;
       /* corsa veloce: sopra i 14,4 km/h */
       if (v >= 4) hi += v * dt;
+    }
+    /* in quale tratto in campo (-1 fuori): tra un tratto e l'altro non si conta niente */
+    const partOf = (t) => parts.findIndex((r) => t >= r.a && t <= r.b);
+    /* minuti in campo: il tempo tra un punto e l'altro dei tratti in campo. Con la registrazione «intelligente»
+       dell'orologio i punti possono essere radi (anche da fermi): fino a un minuto tra due punti conta tutto */
+    let dur = 0;
+    for (let i = 1; i < seg.length; i++) {
+      const dt = (seg[i].t - seg[i - 1].t) / 1000;
+      if (dt > 0 && partOf(seg[i].t) === partOf(seg[i - 1].t)) dur += Math.min(dt, 60);
+    }
+    /* chilometri: se il file ha la distanza dell'orologio (Garmin e quasi tutti), quella fatta nei minuti in campo,
+       così tornano con i suoi; se no dalla velocità, o dai punti lisciati */
+    let ks = devSp ? 'spd' : 'pos';
+    const segDi = seg.filter((r) => r.di != null);
+    if (segDi.length >= 30 && segDi.length >= 0.6 * segPos.length) {
+      let d = 0;
+      for (let i = 1; i < segDi.length; i++) {
+        const a = segDi[i - 1], b = segDi[i];
+        if (partOf(a.t) !== partOf(b.t)) continue;
+        /* via i salti (una distanza che riparte o un balzo impossibile) */
+        const dd = b.di - a.di, dt = Math.max(1, (b.t - a.t) / 1000);
+        if (dd > 0 && dd <= V_MAX * dt + 5) d += dd;
+      }
+      dist = d; ks = 'dev';
+      hi = Math.min(hi, dist);
     }
     /* velocità massima: media di tre punti di fila */
     const v3 = vm.map((x, i) => { const a = [vm[i - 1], x, vm[i + 1]].filter((z) => z && z.v != null && Math.abs(z.t - x.t) <= 3000); return a.length ? a.reduce((s, z) => s + z.v, 0) / a.length : 0; });
@@ -2849,7 +2873,7 @@ const Gps = (() => {
 
     const data = {
       v: 1, src: file.src, km: r2(dist / 1000), hi: r2(hi / 1000), kmAll: kmAll != null ? r2(Math.max(kmAll, dist / 1000)) : null, vmax: r1(vmax), spr,
-      dur: Math.round(dur), t0, t1, sp: devSp ? 'dev' : 'pos', n: SP.length, o, g: grid,
+      dur: Math.round(dur), t0, t1, sp: devSp ? 'dev' : 'pos', ks, n: SP.length, o, g: grid,
       ax: axis ? [axis.deg, axis.R] : null, ro: opt.role || null,
     };
     return { data, hr, geo, from, guess: { own, conf: Math.round(conf * 100) / 100 }, pts: hp };
@@ -3908,8 +3932,13 @@ const Ctx = createContext(null);
    A ogni modifica dell'app: alza APP_VER (anno.mese.giorno, poi .2, .3… se escono più versioni nello stesso giorno)
    e scrivi in cima a NOVITA cosa cambia per chi gioca. Il service worker legge APP_VER per l'avviso «Aggiorna»;
    le prove automatiche controllano che la prima voce di NOVITA abbia la stessa versione. */
-const APP_VER = '2026.11.30.2';
+const APP_VER = '2026.12.2';
 const NOVITA = [
+  { v: '2026.12.2', d: '2 dicembre 2026', items: [
+    'I chilometri sono quelli dell\'orologio: se nel file c\'è la sua distanza (Garmin e quasi tutti), l\'app usa quella fatta nei minuti in campo. Prima li ricavava dalla velocità e potevano venire un po\' diversi.',
+    'Dopo aver letto il file, «Salva l\'attività» resta sempre in fondo allo schermo, e se esci senza salvare l\'app te lo chiede: finché non salvi, l\'attività non la vede nessuno.',
+    'Nello Storico → Classifiche le voci Km e Velocità ci sono sempre, anche prima della prima attività salvata.',
+  ] },
   { v: '2026.11.30.2', d: '30 novembre 2026', items: [
     'Traguardi della Corsa, con le attività dell\'orologio: la prima caricata, 4, 6 e 8 km in una partita, 22, 26 e 30 km/h di velocità massima, 25, 100 e 250 km in tutto.',
     'Se ne raggiungi uno caricando l\'attività, lo trovi subito sotto i tuoi numeri della partita. Gli altri traguardi non cambiano.',
@@ -12485,7 +12514,7 @@ const METRICS = [
   { k: 'pres', l: 'Presenze', one: 'presenza', many: 'presenze' },
   { k: 'og', l: 'Autogol', one: 'autogol', many: 'autogol' },
   { k: 'pron', l: 'Pronostici' },
-  /* dalle attività dell'orologio: compaiono quando qualcuno ne ha caricata una */
+  /* dalle attività dell'orologio: ci sono appena il database le gestisce, anche prima della prima attività */
   { k: 'km', l: 'Km', act: true },
   { k: 'vel', l: 'Velocità', act: true },
 ];
@@ -12493,7 +12522,7 @@ const METRICS = [
 function Leaderboard() {
   const C = useContext(Ctx);
   const [k, setK] = useState(() => { const v = storicoMetric || 'g'; storicoMetric = null; return v; });
-  const mets = METRICS.filter((x) => !x.act || (C.acts && C.acts.ok && C.acts.list.length > 0));
+  const mets = METRICS.filter((x) => !x.act || (C.acts && C.acts.ok));
   const met = METRICS.find((x) => x.k === k);
   const segOpts = mets.map((x) => ({ v: x.k, l: x.l }));
   const segCls = mets.length > 6 ? 'seg-scroll wide' : 'seg-scroll';
@@ -13194,7 +13223,12 @@ function ActNewScreen({ mid, file }) {
     } catch (e) { return { e: e && e.gps ? e : { code: 'format' } }; }
   }, [parsed, m && JSON.stringify(m.geo || null), !!others, others && others.length, any]);
   useEffect(() => { ACT_DRAFT = { mid, file, parsed, any, flip, pub, data: res && res.r ? res.r.data : null }; }, [parsed, any, flip, pub, res]);
-  const back = () => { ACT_DRAFT = null; C.back(); };
+  const leave = () => { ACT_DRAFT = null; C.back(); };
+  /* letta ma non salvata: prima di uscire si chiede, se no nessuno la vede (nemmeno nelle classifiche) */
+  const back = () => {
+    if (!res || !res.r) return leave();
+    C.openSheet({ k: 'confirm', title: 'Esci senza salvare?', text: 'L\'attività non è ancora salvata: finché non tocchi «Salva l\'attività» i numeri e la mappa restano solo qui, non li vede nessuno e non vanno in classifica.', label: 'Esci senza salvare', cancelLabel: 'Resta', danger: true, onYes: leave });
+  };
   if (!m) return html`<${Page} title="La tua attività" onBack=${back}><div class="card empty">Partita non trovata.</div><//>`;
   const sub = dayLong(m) + ' · ' + (m.field || 'campo da definire');
   const err = rerr || (res && res.e);
@@ -13242,8 +13276,8 @@ function ActNewScreen({ mid, file }) {
     ${r.data.kmAll != null && r.data.kmAll - r.data.km > 0.15 && html`<div class="tiny faint">In tutta l'attività, tragitto compreso, l'orologio ha registrato ${kmTxt(r.data.kmAll)} km: qui contano solo i ${minOf(r.data.dur)} minuti in campo.</div>`}
     ${r.hr ? html`<${HrBlock} hr=${r.hr} mine pub=${pub} onPub=${setPub} />` : html`<div class="note"><${Icon} n="heart" s="16" /><span>Nel file non c'è il battito.</span></div>`}
     <div class="note"><${Icon} n="pitch" s="16" /><span class="grow">${fromTxt} ${C.canWrite && html`<button class="link" onClick=${() => C.go({ t: 'actField', mid: m.id })}>Sistema il campo</button>`}</span></div>
-    <button class="btn primary block" disabled=${busy} onClick=${save}>${busy ? 'Salvo…' : 'Salva l\'attività'}</button>
     <div class="tiny faint">Si salvano i numeri e la mappa. La traccia GPS (dove sei passato prima e dopo) resta sul tuo telefono. Chilometri, velocità, scatti e mappa li vedono i compagni del gruppo; il battito solo se lo spunti.</div>
+    <div class="sticky-act"><button class="btn primary block" disabled=${busy} onClick=${save}>${busy ? 'Salvo…' : 'Salva l\'attività · ' + kmTxt(r.data.km) + ' km'}</button></div>
   <//>`;
 }
 
@@ -13466,7 +13500,10 @@ function ActBoard({ k }) {
   });
   const rows = C.players.filter((p) => by[p.id]).map((p) => ({ p, v: by[p.id][k], s: by[p.id] }))
     .sort((x, y) => y.v - x.v || dispName(x.p).localeCompare(dispName(y.p), 'it'));
-  if (!rows.length) return html`<div class="card empty small">Ancora nessuna attività dall'orologio: si caricano dai Dettagli delle partite giocate.</div>`;
+  if (!rows.length) return html`<div class="card empty stack-8">
+    <div class="h3">Ancora nessuna attività</div>
+    <div class="small muted">Chi gioca con un orologio GPS, dopo la partita, carica il file dai Dettagli della partita e tocca «Salva l'attività». Da lì la sua corsa compare qui, nei Dettagli della partita (toccando il nome si apre la sua mappa) e nel suo profilo, alla voce Corsa.</div>
+  </div>`;
   const val = (v) => (k === 'km' ? kmTxt(v) : f1(v));
   const unit = k === 'km' ? 'km' : 'km/h';
   const sub = (x) => (k === 'km' ? 'in ' + plural(x.s.n, 'partita', 'partite') + ' · ' + kmTxt(x.s.km / x.s.n) + ' a partita' : 'la più veloce in ' + plural(x.s.n, 'partita', 'partite'));
@@ -13783,7 +13820,7 @@ function HelpSheet({ onClose }) {
       <div><h3 class="h3">Notifiche delle partite</h3><p class="muted">Con le notifiche attive ti avvisiamo quando c'è una nuova partita o un sondaggio, quando il sondaggio sceglie il giorno, quando un amico ti invita, quando si libera un posto e tocca a te, quando chi organizza ti manda in panchina, se la partita cambia o viene annullata, quando si vota l'MVP e il giorno prima della partita. Si spengono in Impostazioni → Notifiche, lasciando quelle dei messaggi.</p></div>
       <div><h3 class="h3">Link e QR d'invito</h3><p class="muted">Dal gruppo (Invita) e dalla partita (Link e QR) mandi il link su WhatsApp o fai inquadrare il QR. Con il link di un amministratore del gruppo si entra subito; con quello degli altri si chiede di entrare. Chi non è ancora iscritto si iscrive e poi arriva lì. L'amministratore può rifare il link: quello vecchio fa solo chiedere di entrare.</p></div>
       <div><h3 class="h3">Pronostici</h3><p class="muted">Quando le squadre sono fatte, nei Dettagli della partita scrivi il risultato che prevedi, fino al fischio d'inizio. Quelli degli altri si vedono a partita iniziata. Risultato esatto 3 punti, esito giusto (vittoria o pareggio) 1 punto. La classifica è nello Storico, in Classifiche → Pronostici, con gli esiti indovinati dall'app: riesci a batterla? Le stats non cambiano.</p></div>
-      <div><h3 class="h3">Corsa e mappa termica</h3><p class="muted">Se giochi con un orologio GPS (Garmin, Coros, Polar, Suunto…), avvia l'attività all'aperto con il GPS acceso e, dopo la partita, caricala dai Dettagli: va bene lo .zip che dà Garmin Connect con «Esporta originale» (sul sito, anche dal telefono), o un file .FIT, .GPX o .TCX. Il telefono legge il file e tiene solo i minuti passati in campo, senza il tragitto: chilometri, velocità massima (media di 3 secondi, per non contare i salti del GPS), scatti sopra i 18 km/h, corsa veloce sopra i 14 km/h, battito e la mappa termica. Si salvano solo i numeri e la mappa (caselle di 2 metri), mai la traccia GPS. Numeri e mappa li vedono i compagni del gruppo; il battito solo tu, finché non spunti «Fai vedere il battito ai compagni». Con chilometri e velocità si raggiungono anche i traguardi della Corsa, che come gli altri traguardi si vedono nel profilo. Il campo, cioè dove sta, com'è girato e quanto è grande, si ricava dalle attività caricate: più sono, più è preciso. Se non torna, chiunque lo sistema a mano da «Sistema il campo»; vale per tutta la partita e per le prossime su quel campo. In basso c'è sempre la porta che difendevi: se è al contrario, «Gira il campo». Il GPS dell'orologio sbaglia di qualche metro: la mappa dice bene in che zona hai giocato, non il punto esatto. Le classifiche dei chilometri e della velocità sono nello Storico.</p></div>
+      <div><h3 class="h3">Corsa e mappa termica</h3><p class="muted">Se giochi con un orologio GPS (Garmin, Coros, Polar, Suunto…), avvia l'attività all'aperto con il GPS acceso e, dopo la partita, caricala dai Dettagli: va bene lo .zip che dà Garmin Connect con «Esporta originale» (sul sito, anche dal telefono), o un file .FIT, .GPX o .TCX. Il telefono legge il file e tiene solo i minuti passati in campo, senza il tragitto: chilometri (quelli dell'orologio, se nel file c'è la sua distanza, come nei Garmin), velocità massima (media di 3 secondi, per non contare i salti del GPS), scatti sopra i 18 km/h, corsa veloce sopra i 14 km/h, battito e la mappa termica. Poi tocchi «Salva l'attività»: finché non salvi, non la vede nessuno. Si salvano solo i numeri e la mappa (caselle di 2 metri), mai la traccia GPS. Numeri e mappa li vedono i compagni del gruppo; il battito solo tu, finché non spunti «Fai vedere il battito ai compagni». Con chilometri e velocità si raggiungono anche i traguardi della Corsa, che come gli altri traguardi si vedono nel profilo. Il campo, cioè dove sta, com'è girato e quanto è grande, si ricava dalle attività caricate: più sono, più è preciso. Se non torna, chiunque lo sistema a mano da «Sistema il campo»; vale per tutta la partita e per le prossime su quel campo. In basso c'è sempre la porta che difendevi: se è al contrario, «Gira il campo». Il GPS dell'orologio sbaglia di qualche metro: la mappa dice bene in che zona hai giocato, non il punto esatto. Le attività dei compagni le trovi nei Dettagli della partita (tocca un nome per la sua mappa; con due o più c'è «Mappa delle squadre»), nel profilo di ognuno alla voce Corsa e nello Storico → Classifiche, alle voci Km e Velocità.</p></div>
       <div><h3 class="h3">Colori e home</h3><p class="muted">In Impostazioni scegli il colore dell'app, l'ordine delle sezioni della home, quelle da nascondere e con che scheda si apre l'app. Valgono per quel telefono.</p></div>
       <div><h3 class="h3">Addobbi delle feste</h3><p class="muted">Nei giorni di festa l'app si addobba: Halloween, la neve dall'8 dicembre al 6 gennaio, Natale, Capodanno, Befana, Carnevale, San Valentino, Pasqua e Pasquetta, Ferragosto. Il disegno accanto al titolo, se lo tocchi, rifà l'effetto. Si spengono in Impostazioni.</p></div>
       <div><h3 class="h3">Messaggi</h3><p class="muted">Nella scheda Messaggi ci sono la chat di ogni tuo gruppo e le chat private con i compagni di gruppo e gli amici: le private le leggete solo voi due. Puoi mandare foto, GIF e sticker, emoji e vocali (tieni premuto il microfono; scorri a sinistra per annullare, in su per continuare senza tenere). Tieni premuto un messaggio per reagire, rispondere, copiarlo, inoltrarlo in un'altra chat, modificarlo nei primi 15 minuti o eliminarlo; trascinalo verso destra per rispondere al volo. Con @ chiami qualcuno del gruppo. Una spunta: inviato; due grigie: arrivato; due blu: letto da tutti (tenendo premuto un tuo messaggio, Info dice chi l'ha letto). Le notifiche si attivano da Impostazioni; una chat si silenzia toccando il suo nome in alto.</p></div>
