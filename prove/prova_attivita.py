@@ -324,6 +324,12 @@ async def main():
         alltxt = await page.locator('text=tragitto compreso').first.inner_text() if await page.locator('text=tragitto compreso').count() else ''
         kall = num(alltxt.split('registrato')[-1]) if alltxt else None
         check(kall is not None and abs(kall - truth['kmAll']) < 0.1, f'e dice quanti chilometri c\'erano in tutta l\'attività ({kall}, veri {truth["kmAll"]:.2f})')
+        when = await page.locator('.act-when').inner_text()
+        check(re.search(r'^Contano i 50 minuti in campo, dalle \d\d:\d\d alle \d\d:\d\d\. Il file va dalle \d\d:\d\d alle \d\d:\d\d: ', when) is not None,
+              'e da che ora a che ora ha contato i minuti in campo: ' + when)
+        check(await page.locator('.act-nodist').count() == 0, 'con il .FIT (dentro c\'è la distanza dell\'orologio) nessun avviso sui chilometri')
+        nd = await page.locator('svg.pitch .heat-north').get_attribute('data-deg')
+        check(nd is not None and int(nd) in (-38, 142), f'sulla mappa la freccia del nord, girata come il campo di Le Giraffe (lato lungo a 38°): {nd}°')
         hr = num(await page.locator('.stat', has=page.locator('span', has_text='di media')).locator('b').first.inner_text())
         check(hr is not None and abs(hr - truth['hr']) <= 2, f'battito medio {hr} (vero {truth["hr"]})')
         box = page.get_by_label('Fai vedere il battito ai compagni')
@@ -354,6 +360,9 @@ async def main():
         toast = await page.locator('.toast').all_inner_texts()
         check(any('nuovi traguardi' in x for x in toast), 'con i coriandoli e l\'avviso dei traguardi nuovi: ' + ' / '.join(toast))
         check(await page.locator('.chip', has_text='Lo vedi solo tu').count() == 1, 'il battito è ancora solo mio')
+        when = await page.locator('.act-when').inner_text()
+        check(re.search(r'^Minuti in campo contati dalle \d\d:\d\d alle \d\d:\d\d; chilometri dell\'orologio\.$', when) is not None and await page.locator('.act-nodist').count() == 0,
+              'nella mia attività salvata: ' + when)
         await page.get_by_label('Fai vedere il battito ai compagni').check()
         await page.wait_for_timeout(900)
         check(await page.locator('.chip', has_text='Lo vedono i compagni').count() == 1, 'spuntandolo lo vedono i compagni')
@@ -453,6 +462,12 @@ async def main():
         await page.wait_for_timeout(2500)
         kg = await tile(page, 'km in campo')
         check(kg is not None and abs(kg - truth['km']) / truth['km'] < 0.08, f'dal .GPX senza velocità: {kg} km (veri {truth["km"]:.2f})')
+        nodist = page.locator('.act-nodist')
+        check(await nodist.count() == 1 and 'non c\'è la distanza dell\'orologio' in await nodist.inner_text()
+              and await nodist.get_by_role('button', name='Carica lo .zip originale').count() == 1,
+              'con il .GPX l\'app avvisa che i km sono ricostruiti dai punti, e propone lo .zip originale')
+        when = await page.locator('.act-when').inner_text()
+        check('registrato' not in when, 'e non dice «l\'orologio ha registrato», perché nel .GPX la distanza non c\'è: ' + when)
         vg = await tile(page, 'velocità massima')
         check(vg is not None and abs(vg - truth['vmax']) < 3.5, f'velocità massima dal .GPX {vg} km/h (vera {truth["vmax"]})')
         check(await page.get_by_role('button', name='Gira il campo').count() == 1, 'qui la porta non si sa ancora: c\'è «Gira il campo»')
