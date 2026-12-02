@@ -3937,8 +3937,11 @@ const Ctx = createContext(null);
    A ogni modifica dell'app: alza APP_VER (anno.mese.giorno, poi .2, .3… se escono più versioni nello stesso giorno)
    e scrivi in cima a NOVITA cosa cambia per chi gioca. Il service worker legge APP_VER per l'avviso «Aggiorna»;
    le prove automatiche controllano che la prima voce di NOVITA abbia la stessa versione. */
-const APP_VER = '2026.12.2.2';
+const APP_VER = '2026.12.2.3';
 const NOVITA = [
+  { v: '2026.12.2.3', d: '2 dicembre 2026', items: [
+    'Per scaricare l\'attività da Garmin Connect la voce giusta è «Esporta file», la prima dell\'ingranaggio ⚙️ dell\'attività (un tempo si chiamava «Esporta originale»): arriva uno .zip da caricare così com\'è. Va bene anche il .TCX. Con il .GPX invece i chilometri vanno ricostruiti dai punti.',
+  ] },
   { v: '2026.12.2.2', d: '2 dicembre 2026', items: [
     'Se carichi un .GPX l\'app ti avvisa: ha solo i punti, senza la distanza dell\'orologio, e i chilometri ricostruiti possono venire diversi da quelli di Garmin. Con lo .zip di «Esporta file» (la prima voce dell\'ingranaggio ⚙️ su Garmin Connect) o con il .TCX sono proprio i suoi.',
     'Sotto i numeri c\'è da che ora a che ora l\'app ha contato i minuti in campo.',
