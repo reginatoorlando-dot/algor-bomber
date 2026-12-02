@@ -1458,6 +1458,10 @@ button.pc-ovr { appearance: none; border: 0; background: none; padding: 0; margi
 .heat-img { pointer-events: none; }
 .heat-lbl text { font: 700 4px/1 var(--f-body); fill: rgba(255, 255, 255, 0.92); text-anchor: middle; letter-spacing: 0.04em; paint-order: stroke; stroke: rgba(0, 0, 0, 0.38); stroke-width: 0.7px; text-transform: uppercase; }
 .heat-lbl path { fill: none; stroke: rgba(255, 255, 255, 0.9); stroke-width: 0.9; stroke-linecap: round; stroke-linejoin: round; }
+.heat-north circle { fill: rgba(0, 0, 0, 0.32); stroke: rgba(255, 255, 255, 0.85); stroke-width: 0.5; }
+.heat-north path { fill: #fff; }
+.heat-north path.s { fill: rgba(255, 255, 255, 0.4); }
+.heat-north text { font: 700 3.6px/1 var(--f-body); fill: #fff; text-anchor: middle; dominant-baseline: central; paint-order: stroke; stroke: rgba(0, 0, 0, 0.45); stroke-width: 0.6px; }
 .chip.hr { background: var(--bad-soft); color: var(--bad); gap: 3px; }
 .act-row .chip.hr .ic { width: 13px; height: 13px; }
 .hr-line { display: block; width: 100%; height: 56px; }
@@ -2876,7 +2880,8 @@ const Gps = (() => {
       dur: Math.round(dur), t0, t1, sp: devSp ? 'dev' : 'pos', ks, n: SP.length, o, g: grid,
       ax: axis ? [axis.deg, axis.R] : null, ro: opt.role || null,
     };
-    return { data, hr, geo, from, guess: { own, conf: Math.round(conf * 100) / 100 }, pts: hp };
+    /* da quando a quando va il file: solo per l'anteprima, non si salva */
+    return { data, hr, geo, from, guess: { own, conf: Math.round(conf * 100) / 100 }, pts: hp, span: [recs[0].t, recs[recs.length - 1].t] };
   }
 
   /* ---------- densità per disegnare la mappa termica sul campo (viewBox 100 × 160 dell'app) ----------
@@ -3932,8 +3937,13 @@ const Ctx = createContext(null);
    A ogni modifica dell'app: alza APP_VER (anno.mese.giorno, poi .2, .3… se escono più versioni nello stesso giorno)
    e scrivi in cima a NOVITA cosa cambia per chi gioca. Il service worker legge APP_VER per l'avviso «Aggiorna»;
    le prove automatiche controllano che la prima voce di NOVITA abbia la stessa versione. */
-const APP_VER = '2026.12.2';
+const APP_VER = '2026.12.2.2';
 const NOVITA = [
+  { v: '2026.12.2.2', d: '2 dicembre 2026', items: [
+    'Se carichi un .GPX l\'app ti avvisa: ha solo i punti, senza la distanza dell\'orologio, e i chilometri ricostruiti possono venire diversi da quelli di Garmin. Con lo .zip di «Esporta originale» sono proprio i suoi.',
+    'Sotto i numeri c\'è da che ora a che ora l\'app ha contato i minuti in campo.',
+    'Sulla mappa termica c\'è la freccia del nord, per confrontarla con quella di Garmin (che ha il nord in alto), e la mappa di una sola attività è meno sfumata: si vedono meglio le zone.',
+  ] },
   { v: '2026.12.2', d: '2 dicembre 2026', items: [
     'I chilometri sono quelli dell\'orologio: se nel file c\'è la sua distanza (Garmin e quasi tutti), l\'app usa quella fatta nei minuti in campo. Prima li ricavava dalla velocità e potevano venire un po\' diversi.',
     'Dopo aver letto il file, «Salva l\'attività» resta sempre in fondo allo schermo, e se esci senza salvare l\'app te lo chiede: finché non salvi, l\'attività non la vede nessuno.',
@@ -12955,7 +12965,7 @@ function StoricoScreen() {
    Servono aggiornamento-attivita.sql e le sue funzioni (act_list, act_set, act_vis, act_del):
    senza, la sezione non compare (agli amministratori dell'app un avviso).
    ============================================================ */
-const ACT_HOWTO = 'Da Garmin Connect, sul sito connect.garmin.com (si apre anche dal browser del telefono): apri l\'attività, tocca l\'ingranaggio ⚙️ e «Esporta originale». Arriva uno .zip: caricalo così com\'è. Da Strava, sul sito: attività, ⋯, «Esporta GPX». Vanno bene anche i file .FIT, .GPX e .TCX di altri orologi e app.';
+const ACT_HOWTO = 'Da Garmin Connect, sul sito connect.garmin.com (si apre anche dal browser del telefono): apri l\'attività, tocca l\'ingranaggio ⚙️ e «Esporta originale», non «Esporta in GPX» (il .GPX ha solo i punti, senza la distanza dell\'orologio). Arriva uno .zip: caricalo così com\'è. Da Strava, sul sito: attività, ⋯, «Esporta GPX». Vanno bene anche i file .FIT, .GPX e .TCX di altri orologi e app.';
 const kmTxt = (v) => (Math.round(numOr(v, 0) * 100) / 100).toFixed(2).replace('.', ',');
 const minOf = (s) => Math.round(numOr(s, 0) / 60);
 /* il file appena caricato e non ancora salvato (con le scelte fatte): resta mentre si sistema il campo,
@@ -13072,12 +13082,23 @@ function heatUrl(dens, gamma) {
   } catch (e) { return null; }
 }
 /* il campo nello stile scelto, con sopra la mappa: in basso la porta difesa, si attacca verso l'alto */
+/* dov'è il nord nel disegno del campo (in basso la porta «own»): gradi in senso orario dall'alto.
+   Serve per confrontare la mappa con quella di Garmin, che ha sempre il nord in alto */
+function northDeg(geo, own) {
+  if (!geo || typeof geo.a !== 'number') return null;
+  const a = geo.a * Math.PI / 180, k = own === 1 ? -1 : 1;
+  const ux = Math.sin(a) * k, uy = Math.cos(a) * k; /* l'alto del disegno, nel piano est-nord */
+  return Math.round(Math.atan2(-ux, uy) * 180 / Math.PI);
+}
 function HeatPitch({ list, geo, own, label, bottom, idp, gamma }) {
   const C = useContext(Ctx);
   const cs = campoOf(C.campo);
   const sig = list.map((a) => (a.uid || '') + ':' + (a.t || '') + ':' + ((a.data && a.data.o) || []).join('/') + ':' + ((a.data && a.data.g && a.data.g.d) || '')).join(',');
   const gsig = geo ? [geo.c[0], geo.c[1], geo.a, geo.L, geo.W].join(',') : '';
-  const url = useMemo(() => (geo ? heatUrl(Gps.density(list, geo, own), gamma) : null), [sig, gsig, own]);
+  /* una sola attività: sfumatura di 1,8 m, si vedono meglio le zone; più attività insieme: 2,6 m */
+  const sg = list.length === 1 ? 1.8 : 2.6;
+  const url = useMemo(() => (geo ? heatUrl(Gps.density(list, geo, own, sg), gamma) : null), [sig, gsig, own, sg]);
+  const nd = northDeg(geo, own);
   return html`<div class="pitch-wrap heat-wrap">
     <svg class=${'pitch st-' + cs.v} viewBox="0 0 100 160" role="img" aria-label=${label}>
       <${PitchLayers} cs=${cs} id=${idp || 'hm'} part="all" grain />
@@ -13087,6 +13108,11 @@ function HeatPitch({ list, geo, own, label, bottom, idp, gamma }) {
         <text x="50" y="31">attacco</text>
         ${bottom && html`<text x="50" y="134.6">${bottom}</text>`}
       </g>
+      ${nd != null && html`<g class="heat-north" data-deg=${nd} aria-hidden="true">
+        <circle cx="89" cy="13" r="5.4" />
+        <g transform=${'rotate(' + nd + ' 89 13)'}><path d="M89 8.5l1.5 4.5h-3z" /><path class="s" d="M89 17.5l1.5-4.5h-3z" /></g>
+        <text x=${(89 + Math.sin(nd * Math.PI / 180) * 8.3).toFixed(1)} y=${(13 - Math.cos(nd * Math.PI / 180) * 8.3).toFixed(1)}>N</text>
+      </g>`}
     </svg>
     <${CampoBtn} />
   </div>`;
@@ -13273,7 +13299,11 @@ function ActNewScreen({ mid, file }) {
       ${side && html`<button class="btn sm" onClick=${() => setFlip(!flip)}><${Icon} n="rotate" s="16" /> Gira il campo</button>`}
     </div>`}
     <${ActTiles} d=${r.data} />
-    ${r.data.kmAll != null && r.data.kmAll - r.data.km > 0.15 && html`<div class="tiny faint">In tutta l'attività, tragitto compreso, l'orologio ha registrato ${kmTxt(r.data.kmAll)} km: qui contano solo i ${minOf(r.data.dur)} minuti in campo.</div>`}
+    ${r.data.ks !== 'dev' && html`<div class="note warn act-nodist"><${Icon} n="info" s="16" /><span class="grow stack-8">
+      <span>Nel file non c'è la distanza dell'orologio (succede con i .GPX, che hanno solo i punti): i chilometri li ricostruisce l'app dai punti GPS e possono venire diversi da quelli di Garmin. Per avere proprio i suoi carica lo .zip di «Esporta originale».</span>
+      <span><${ActUpload} m=${m} cls="sm" label="Carica lo .zip originale" onFile=${(f) => { ACT_DRAFT = null; C.swap({ t: 'actNew', mid: m.id, file: f }); }} /></span>
+    </span></div>`}
+    <div class="tiny faint act-when">Contano i ${minOf(r.data.dur)} minuti in campo, dalle ${fmtClock(r.data.t0)} alle ${fmtClock(r.data.t1)}.${r.span ? ' Il file va dalle ' + fmtClock(r.span[0]) + ' alle ' + fmtClock(r.span[1]) + (r.data.ks === 'dev' && r.data.kmAll != null ? ': in tutto, tragitto compreso, l\'orologio ha registrato ' + kmTxt(r.data.kmAll) + ' km' : '') + '.' : ''}</div>
     ${r.hr ? html`<${HrBlock} hr=${r.hr} mine pub=${pub} onPub=${setPub} />` : html`<div class="note"><${Icon} n="heart" s="16" /><span>Nel file non c'è il battito.</span></div>`}
     <div class="note"><${Icon} n="pitch" s="16" /><span class="grow">${fromTxt} ${C.canWrite && html`<button class="link" onClick=${() => C.go({ t: 'actField', mid: m.id })}>Sistema il campo</button>`}</span></div>
     <div class="tiny faint">Si salvano i numeri e la mappa. La traccia GPS (dove sei passato prima e dopo) resta sul tuo telefono. Chilometri, velocità, scatti e mappa li vedono i compagni del gruppo; il battito solo se lo spunti.</div>
@@ -13338,13 +13368,18 @@ function ActivityScreen({ mid, uid }) {
       : html`<div class="card empty small muted">Manca il campo per disegnare la mappa.</div>`}
     ${own0 == null && html`<div class="note"><${Icon} n="info" s="16" /><span>${side ? 'Non si sa ancora da che parte difendeva la sua squadra' : 'Non si sa in che squadra era'}: la porta in basso è a caso.</span></div>`}
     <${ActTiles} d=${a.data} />
+    ${a.data.t0 && a.data.t1 && html`<div class="tiny faint act-when">Minuti in campo contati dalle ${fmtClock(a.data.t0)} alle ${fmtClock(a.data.t1)}${a.data.ks === 'dev' ? '; chilometri dell\'orologio' : a.data.ks ? '; chilometri ricostruiti dai punti GPS' : ''}.</div>`}
+    ${mine && C.canWrite && a.data.ks !== 'dev' && html`<div class="note warn act-nodist"><${Icon} n="info" s="16" /><span class="grow stack-8">
+      <span>${a.data.src === 'gpx' ? 'Hai caricato un .GPX, che ha solo i punti: i' : 'I'} chilometri li ha ricostruiti l'app e possono essere diversi da quelli di Garmin. Ricarica lo .zip di «Esporta originale» e saranno proprio quelli dell'orologio: prende il posto di questa.</span>
+      <span><${ActUpload} m=${m} cls="sm" label="Carica lo .zip originale" onFile=${(f) => { ACT_DRAFT = null; C.swap({ t: 'actNew', mid, file: f }); }} /></span>
+    </span></div>`}
     ${a.hr ? html`<${HrBlock} hr=${a.hr} mine=${mine} pub=${a.pub} onPub=${mine && C.canWrite ? setPub : null} busy=${busy} />`
       : !mine && a.hasHr ? html`<div class="note"><${Icon} n="lock" s="16" /><span>Il battito lo vede solo ${p ? dispName(p) : 'chi l\'ha caricato'}.</span></div>` : null}
     ${won.length > 0 && html`<section class="sec act-won">
       <div class="sec-h"><h2 class="h3">${won.length === 1 ? 'Traguardo raggiunto' : 'Traguardi raggiunti'}</h2><button class="link" onClick=${() => C.go({ t: 'badges', id: uid, scope: 'group' })}>Vedi tutti</button></div>
       <div class="card"><div class="badges">${won.map((b) => html`<${BadgeTile} key=${b.k} b=${b} pid=${uid} scope="group" />`)}</div></div>
     </section>`}
-    <div class="tiny faint">${geoLine(m)}. GPS dell'orologio: la mappa è precisa a qualche metro, le zone del campo si leggono bene.</div>
+    <div class="tiny faint">${geoLine(m)}. In basso la porta che difendeva, la freccia N indica il nord (nella mappa di Garmin il nord è in alto). GPS dell'orologio: la mappa è precisa a qualche metro, le zone del campo si leggono bene.</div>
     ${C.canWrite && html`<div class="act-tools">
       ${geo && side && html`<button class="btn sm" onClick=${flip}><${Icon} n="rotate" s="16" /> Porte al contrario? Gira il campo</button>`}
       <button class="btn sm" onClick=${() => C.go({ t: 'actField', mid })}><${Icon} n="pitch" s="16" /> Sistema il campo</button>
@@ -13820,7 +13855,7 @@ function HelpSheet({ onClose }) {
       <div><h3 class="h3">Notifiche delle partite</h3><p class="muted">Con le notifiche attive ti avvisiamo quando c'è una nuova partita o un sondaggio, quando il sondaggio sceglie il giorno, quando un amico ti invita, quando si libera un posto e tocca a te, quando chi organizza ti manda in panchina, se la partita cambia o viene annullata, quando si vota l'MVP e il giorno prima della partita. Si spengono in Impostazioni → Notifiche, lasciando quelle dei messaggi.</p></div>
       <div><h3 class="h3">Link e QR d'invito</h3><p class="muted">Dal gruppo (Invita) e dalla partita (Link e QR) mandi il link su WhatsApp o fai inquadrare il QR. Con il link di un amministratore del gruppo si entra subito; con quello degli altri si chiede di entrare. Chi non è ancora iscritto si iscrive e poi arriva lì. L'amministratore può rifare il link: quello vecchio fa solo chiedere di entrare.</p></div>
       <div><h3 class="h3">Pronostici</h3><p class="muted">Quando le squadre sono fatte, nei Dettagli della partita scrivi il risultato che prevedi, fino al fischio d'inizio. Quelli degli altri si vedono a partita iniziata. Risultato esatto 3 punti, esito giusto (vittoria o pareggio) 1 punto. La classifica è nello Storico, in Classifiche → Pronostici, con gli esiti indovinati dall'app: riesci a batterla? Le stats non cambiano.</p></div>
-      <div><h3 class="h3">Corsa e mappa termica</h3><p class="muted">Se giochi con un orologio GPS (Garmin, Coros, Polar, Suunto…), avvia l'attività all'aperto con il GPS acceso e, dopo la partita, caricala dai Dettagli: va bene lo .zip che dà Garmin Connect con «Esporta originale» (sul sito, anche dal telefono), o un file .FIT, .GPX o .TCX. Il telefono legge il file e tiene solo i minuti passati in campo, senza il tragitto: chilometri (quelli dell'orologio, se nel file c'è la sua distanza, come nei Garmin), velocità massima (media di 3 secondi, per non contare i salti del GPS), scatti sopra i 18 km/h, corsa veloce sopra i 14 km/h, battito e la mappa termica. Poi tocchi «Salva l'attività»: finché non salvi, non la vede nessuno. Si salvano solo i numeri e la mappa (caselle di 2 metri), mai la traccia GPS. Numeri e mappa li vedono i compagni del gruppo; il battito solo tu, finché non spunti «Fai vedere il battito ai compagni». Con chilometri e velocità si raggiungono anche i traguardi della Corsa, che come gli altri traguardi si vedono nel profilo. Il campo, cioè dove sta, com'è girato e quanto è grande, si ricava dalle attività caricate: più sono, più è preciso. Se non torna, chiunque lo sistema a mano da «Sistema il campo»; vale per tutta la partita e per le prossime su quel campo. In basso c'è sempre la porta che difendevi: se è al contrario, «Gira il campo». Il GPS dell'orologio sbaglia di qualche metro: la mappa dice bene in che zona hai giocato, non il punto esatto. Le attività dei compagni le trovi nei Dettagli della partita (tocca un nome per la sua mappa; con due o più c'è «Mappa delle squadre»), nel profilo di ognuno alla voce Corsa e nello Storico → Classifiche, alle voci Km e Velocità.</p></div>
+      <div><h3 class="h3">Corsa e mappa termica</h3><p class="muted">Se giochi con un orologio GPS (Garmin, Coros, Polar, Suunto…), avvia l'attività all'aperto con il GPS acceso e, dopo la partita, caricala dai Dettagli: va bene lo .zip che dà Garmin Connect con «Esporta originale» (sul sito, anche dal telefono), o un file .FIT, .GPX o .TCX. Il telefono legge il file e tiene solo i minuti passati in campo, senza il tragitto: chilometri (quelli dell'orologio, se nel file c'è la sua distanza: con lo .zip di Garmin sì, con il .GPX no, e allora l'app li ricostruisce dai punti e possono venire diversi), velocità massima (media di 3 secondi, per non contare i salti del GPS), scatti sopra i 18 km/h, corsa veloce sopra i 14 km/h, battito e la mappa termica. Poi tocchi «Salva l'attività»: finché non salvi, non la vede nessuno. Si salvano solo i numeri e la mappa (caselle di 2 metri), mai la traccia GPS. Numeri e mappa li vedono i compagni del gruppo; il battito solo tu, finché non spunti «Fai vedere il battito ai compagni». Con chilometri e velocità si raggiungono anche i traguardi della Corsa, che come gli altri traguardi si vedono nel profilo. Il campo, cioè dove sta, com'è girato e quanto è grande, si ricava dalle attività caricate: più sono, più è preciso. Se non torna, chiunque lo sistema a mano da «Sistema il campo»; vale per tutta la partita e per le prossime su quel campo. In basso c'è sempre la porta che difendevi: se è al contrario, «Gira il campo». La freccia N dice dov'è il nord: Garmin mette sempre il nord in alto, quindi per confrontare le due mappe gira il telefono finché la N punta in alto. Il GPS dell'orologio sbaglia di qualche metro: la mappa dice bene in che zona hai giocato, non il punto esatto. Le attività dei compagni le trovi nei Dettagli della partita (tocca un nome per la sua mappa; con due o più c'è «Mappa delle squadre»), nel profilo di ognuno alla voce Corsa e nello Storico → Classifiche, alle voci Km e Velocità.</p></div>
       <div><h3 class="h3">Colori e home</h3><p class="muted">In Impostazioni scegli il colore dell'app, l'ordine delle sezioni della home, quelle da nascondere e con che scheda si apre l'app. Valgono per quel telefono.</p></div>
       <div><h3 class="h3">Addobbi delle feste</h3><p class="muted">Nei giorni di festa l'app si addobba: Halloween, la neve dall'8 dicembre al 6 gennaio, Natale, Capodanno, Befana, Carnevale, San Valentino, Pasqua e Pasquetta, Ferragosto. Il disegno accanto al titolo, se lo tocchi, rifà l'effetto. Si spengono in Impostazioni.</p></div>
       <div><h3 class="h3">Messaggi</h3><p class="muted">Nella scheda Messaggi ci sono la chat di ogni tuo gruppo e le chat private con i compagni di gruppo e gli amici: le private le leggete solo voi due. Puoi mandare foto, GIF e sticker, emoji e vocali (tieni premuto il microfono; scorri a sinistra per annullare, in su per continuare senza tenere). Tieni premuto un messaggio per reagire, rispondere, copiarlo, inoltrarlo in un'altra chat, modificarlo nei primi 15 minuti o eliminarlo; trascinalo verso destra per rispondere al volo. Con @ chiami qualcuno del gruppo. Una spunta: inviato; due grigie: arrivato; due blu: letto da tutti (tenendo premuto un tuo messaggio, Info dice chi l'ha letto). Le notifiche si attivano da Impostazioni; una chat si silenzia toccando il suo nome in alto.</p></div>
